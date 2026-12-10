@@ -1448,8 +1448,7 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
             {
                 return Err(RunError::GhcException(io));
             }
-            if let Err(io) =
-                write_output_traces(args, json_target.as_deref(), closed.trace_systems)
+            if let Err(io) = write_output_traces(args, json_target.as_deref(), closed.trace_systems)
             {
                 return Err(RunError::GhcException(io));
             }
