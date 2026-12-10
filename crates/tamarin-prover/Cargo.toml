@@ -37,6 +37,10 @@ libc = "0.2"
 rayon = { workspace = true }
 clap = { workspace = true }
 codespan-reporting = "0.13.1"
+# `--state-audit` report serialisation only — no parity-gated output goes
+# through it (see `src/state_audit.rs`).  Already in the graph via
+# tamarin-server, so this costs no extra build.
+serde_json = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Only process data is needed.

@@ -385,7 +385,8 @@ fn write_output_traces_joins_graphs_the_way_hs_intercalates() {
     ])
     .expect("parse");
 
-    write_output_traces(&a, Vec::new()).expect("empty write");
+    let target = audit_trace_target(&a, "x.spthy");
+    write_output_traces(&a, target.as_deref(), Vec::new()).expect("empty write");
     assert_eq!(fs::read_to_string(&dot).expect("dot file"), "");
     assert_eq!(
         fs::read_to_string(&json).expect("json file"),
@@ -394,6 +395,7 @@ fn write_output_traces_joins_graphs_the_way_hs_intercalates() {
 
     write_output_traces(
         &a,
+        target.as_deref(),
         vec![
             ("a".to_string(), System::empty()),
             ("b".to_string(), System::empty()),

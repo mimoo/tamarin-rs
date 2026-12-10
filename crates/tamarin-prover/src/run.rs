@@ -125,7 +125,7 @@ impl From<tamarin_theory::tools::rule_variants::VariantsError> for RunError {
 
 /// HS `showProofStatus` (Theory/Proof.hs). An all-traces lemma is the
 /// `ExistsNoTrace` system quantifier, an exists-trace lemma `ExistsSomeTrace`.
-fn show_proof_status(exists_trace: bool, status: ProofStatus) -> &'static str {
+pub(crate) fn show_proof_status(exists_trace: bool, status: ProofStatus) -> &'static str {
     match (exists_trace, status) {
         (false, ProofStatus::TraceFound) => "falsified - found trace",
         (false, ProofStatus::Complete) => "verified",
@@ -775,14 +775,19 @@ fn io_exception_reason(e: &std::io::Error) -> String {
 /// directories, then write `body` VERBATIM.  Neither step is guarded there,
 /// so a failure escapes as the [`write_io_exception`] text — returned here for
 /// the caller to report as a [`RunError::GhcException`].
-fn write_file_with_dirs(path: &str, body: &str) -> Result<(), String> {
+fn ensure_parent_dir(path: &str) -> Result<(), String> {
     if let Some(parent) = std::path::Path::new(path).parent()
         && !parent.as_os_str().is_empty()
     {
-        create_dirs(parent).map_err(|(dir, e)| {
+        return create_dirs(parent).map_err(|(dir, e)| {
             write_io_exception(&dir.to_string_lossy(), "createDirectory", &e)
-        })?;
+        });
     }
+    Ok(())
+}
+
+fn write_file_with_dirs(path: &str, body: &str) -> Result<(), String> {
+    ensure_parent_dir(path)?;
     fs::write(path, body).map_err(|e| write_io_exception(path, "withFile", &e))
 }
 
@@ -877,13 +882,36 @@ fn trace_output_label(theory_name: &str, lemma_name: &str, path: &[String]) -> S
 /// retention, the per-lemma collection in the prove loop, and
 /// [`write_output_traces`] itself.
 fn wants_trace_output(args: &Args) -> bool {
-    args.trace_dot.is_some() || args.trace_json.is_some()
+    // `--state-audit` defaults a JSON trace target on (see
+    // [`audit_trace_target`]) so a reported counterexample always has a
+    // serialised trace to point at — it therefore needs the same
+    // solved-`System` retention as an explicit `--output-json`.
+    args.trace_dot.is_some() || args.trace_json.is_some() || args.state_audit.is_some()
+}
+
+/// The JSON trace target for `in_file`: an explicit `--output-json` when
+/// given, otherwise — under `--state-audit` only — one derived from the
+/// report path and the theory's base name, so the files of a multi-theory
+/// run do not overwrite each other's traces.
+///
+/// Mirrors the Haskell fork's `auditTraceTarget`.
+fn audit_trace_target(args: &Args, in_file: &str) -> Option<String> {
+    if let Some(explicit) = &args.trace_json {
+        return Some(explicit.clone());
+    }
+    args.state_audit
+        .as_deref()
+        .map(|audit_file| crate::state_audit::default_trace_target(audit_file, in_file))
 }
 
 /// HS `outputTraces` (Batch.hs), once per input file: the DOT and JSON
 /// writers truncate, so the last file's traces survive. `traces` is in
 /// lemma order, then `proofSystems`' case walk; both writers stream per graph.
-fn write_output_traces(args: &Args, traces: Vec<(String, System)>) -> Result<(), String> {
+fn write_output_traces(
+    args: &Args,
+    json_target: Option<&str>,
+    traces: Vec<(String, System)>,
+) -> Result<(), String> {
     use std::io::Write;
     let opts = tamarin_theory::constraint::system::graph::GraphOptions::default();
     if let Some(p) = &args.trace_dot {
@@ -904,7 +932,7 @@ fn write_output_traces(args: &Args, traces: Vec<(String, System)>) -> Result<(),
         }
         w.flush().map_err(|e| io(&e))?;
     }
-    if let Some(p) = &args.trace_json {
+    if let Some(p) = json_target {
         // `sequentsToJSONPretty graphOptions labelledSystems` — one document
         // for all graphs; an empty list is `{"graphs": []}`.  Batch does NOT
         // pre-abbreviate the systems (that is the web proof route only).
@@ -1296,32 +1324,52 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
         let closed = prove_theory(args, &st, &opts)?;
         // HS `outputTraces` runs only in this close-and-prove
         // branch, before the theory is rendered.
-        if wants_trace_output(args)
-            && let Err(io) = write_output_traces(args, closed.trace_systems)
-        {
-            return Err(RunError::GhcException(io));
+        if wants_trace_output(args) {
+            let json_target = audit_trace_target(args, in_file);
+            // A DERIVED audit target can name a directory nothing has created
+            // yet, and HS's audit mode `createDirectoryIfMissing True`s it. An
+            // explicit `--output-json` keeps upstream's unguarded write, so a
+            // missing directory there is still its IOException.
+            if args.trace_json.is_none()
+                && let Some(t) = &json_target
+                && let Err(io) = ensure_parent_dir(t)
+            {
+                return Err(RunError::GhcException(io));
+            }
+            if let Err(io) =
+                write_output_traces(args, json_target.as_deref(), closed.trace_systems)
+            {
+                return Err(RunError::GhcException(io));
+            }
         }
-        let wf_block = tamarin_theory::pretty_theory::format_wf_block(&st.wf_report);
-        let body = tamarin_theory::pretty_theory::pretty_closed_theory(
-            &st.theory,
-            &closed.proved_lemmas,
-            &wf_block,
-            &build_info,
-        );
-        // HS normal mode: `writeOutput` is true whenever `-o`/`-O` was
-        // given (Batch.hs), and a `mkOutPath` miss — `-o=` with no
-        // `-O` — `die`s with this exact line (Batch.hs) instead
-        // of falling back to stdout: markers printed, stdout empty, rc 1.
-        // (HS processes every file before dying; with several input
-        // files this port dies after the first, an accepted divergence —
-        // the condition is argv-constant, so no file output differs.)
-        if (args.output_file.is_some() || args.output_dir.is_some())
-            && out_path_for(args, in_file).is_none()
-        {
-            return Ok(missing_output_path());
-        }
-        if let Err(io) = emit_output(args, in_file, &body) {
-            return Err(RunError::GhcException(io));
+        // `--state-audit` is a COMPACT mode: the Haskell fork's
+        // `compactOutputMode` renders `Pretty.emptyDoc` for both the closed
+        // theory and the summary, and its audit branch runs before the
+        // `writeOutput` one — so `-o`/`-O` are inert here and the expensive
+        // `prettyClosedTheory` is never built. The report replaces both.
+        if args.state_audit.is_none() {
+            let wf_block = tamarin_theory::pretty_theory::format_wf_block(&st.wf_report);
+            let body = tamarin_theory::pretty_theory::pretty_closed_theory(
+                &st.theory,
+                &closed.proved_lemmas,
+                &wf_block,
+                &build_info,
+            );
+            // HS normal mode: `writeOutput` is true whenever `-o`/`-O` was
+            // given (Batch.hs), and a `mkOutPath` miss — `-o=` with no
+            // `-O` — `die`s with this exact line (Batch.hs) instead
+            // of falling back to stdout: markers printed, stdout empty, rc 1.
+            // (HS processes every file before dying; with several input
+            // files this port dies after the first, an accepted divergence —
+            // the condition is argv-constant, so no file output differs.)
+            if (args.output_file.is_some() || args.output_dir.is_some())
+                && out_path_for(args, in_file).is_none()
+            {
+                return Ok(missing_output_path());
+            }
+            if let Err(io) = emit_output(args, in_file, &body) {
+                return Err(RunError::GhcException(io));
+            }
         }
 
         file_results.push(FileResult {
@@ -1413,6 +1461,41 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
                 println!("{}", doc);
             }
         }
+    } else if let Some(audit_file) = &args.state_audit {
+        // ZKSec `--state-audit`: the report REPLACES the `summary of
+        // summaries:` block (the Haskell fork's `compactOutputMode` renders
+        // it as `Pretty.emptyDoc`), and its verdict decides the exit code.
+        let trace_files: Vec<Option<String>> = file_results
+            .iter()
+            .map(|f| audit_trace_target(args, &f.in_file))
+            .collect();
+        // HS `auditClosedTheory` filters with `lemmaSelector opts`, so the
+        // audit reports on exactly the lemmas `--prove=`/`--lemma=` selected —
+        // the prove loop leaves the others' stored `sorry` proofs in place and
+        // they must not read as "inconclusive".
+        let tally = crate::state_audit::tally(&opts.lemma_names, &file_results);
+        let report =
+            crate::state_audit::report(&opts.lemma_names, &file_results, &trace_files, &tally);
+        if let Err(io) = ensure_parent_dir(audit_file) {
+            return Err(RunError::GhcException(io));
+        }
+        // `BL.writeFile` on the HS side — its IOException names
+        // `withBinaryFile`.
+        let body = serde_json::to_string_pretty(&report)
+            .expect("the report is built from owned strings and numbers — it always serialises");
+        if let Err(e) = fs::write(audit_file, format!("{body}\n")) {
+            return Err(RunError::GhcException(write_io_exception(
+                audit_file,
+                "withBinaryFile",
+                &e,
+            )));
+        }
+        println!("{}", crate::state_audit::headline(&tally));
+        for line in crate::state_audit::diagnostic_lines(&opts.lemma_names, &file_results) {
+            println!("{}", line);
+        }
+        println!("state audit report: {}", audit_file);
+        return Ok(crate::state_audit::exit_code(&tally));
     } else {
         print_overall_summary(&file_results, opts.prove_mode);
     }
