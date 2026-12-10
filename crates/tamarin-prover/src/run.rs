@@ -779,9 +779,8 @@ fn ensure_parent_dir(path: &str) -> Result<(), String> {
     if let Some(parent) = std::path::Path::new(path).parent()
         && !parent.as_os_str().is_empty()
     {
-        return create_dirs(parent).map_err(|(dir, e)| {
-            write_io_exception(&dir.to_string_lossy(), "createDirectory", &e)
-        });
+        return create_dirs(parent)
+            .map_err(|(dir, e)| write_io_exception(&dir.to_string_lossy(), "createDirectory", &e));
     }
     Ok(())
 }
@@ -1269,13 +1268,55 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
         let base_dir = std::path::Path::new(in_file)
             .parent()
             .map(|p| p.to_path_buf());
-        let parsed = match load_theory(&opts, &src, base_dir) {
+        let mut parsed = match load_theory(&opts, &src, base_dir) {
             Ok(thy) => thy,
             Err(e) => {
                 report_parser_error(e, in_file, &src);
                 return Ok(1);
             }
         };
+
+        // `--without-rule` / `--without-restriction`: drop named items before
+        // elaboration, so the rest of the pipeline sees a theory in which that
+        // transition or assumption simply does not exist. This is what an
+        // ablation IS, and doing it here rather than in a forked copy of the
+        // file keeps one theory = one model.
+        //
+        // A name that matches nothing is an ERROR, not a silent no-op: an
+        // ablation that quietly failed to remove anything would report the
+        // UNABLATED result, and the reader would draw the opposite conclusion
+        // from the one the evidence supports. Typos must not be silent here.
+        if !args.without_rule.is_empty() || !args.without_restriction.is_empty() {
+            let mut dropped_rules: Vec<String> = Vec::new();
+            let mut dropped_restrictions: Vec<String> = Vec::new();
+            parsed.items.retain(|item| match item {
+                tamarin_parser::ast::TheoryItem::Rule(r) if args.without_rule.contains(&r.name) => {
+                    dropped_rules.push(r.name.clone());
+                    false
+                }
+                tamarin_parser::ast::TheoryItem::Restriction(x)
+                    if args.without_restriction.contains(&x.name) =>
+                {
+                    dropped_restrictions.push(x.name.clone());
+                    false
+                }
+                _ => true,
+            });
+            for want in &args.without_rule {
+                if !dropped_rules.iter().any(|n| n == want) {
+                    eprintln!("error: --without-rule={want}: no such rule in the theory");
+                    std::process::exit(1);
+                }
+            }
+            for want in &args.without_restriction {
+                if !dropped_restrictions.iter().any(|n| n == want) {
+                    eprintln!(
+                        "error: --without-restriction={want}: no such restriction in the theory"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
 
         if opts.parse_only_mode {
             // HS `--parse-only` (Batch.hs): `prettyOpenTheory` of the parsed
