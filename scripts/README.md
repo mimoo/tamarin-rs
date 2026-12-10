@@ -131,6 +131,7 @@ You do not need to run every script to generate the two caches.
 | Inspect a proof mismatch | `diff_proof_raw.sh` | One lemma at a time; `corpus_raw_diff.sh` batches that diagnostic |
 | Recheck just cached web panes | `pane_byte_check.sh` | Narrow diagnostic, not an additional milestone gate |
 | Verify a Rust refactor | `rs_vs_rs_diff.sh`, `triage_diff_vs_hs.sh` | Compare two Rust builds, then consult Haskell on differences |
+| Cross-fork ZKSec report parity | `zksec_report_gate.sh` | Compares `--state-audit` and `--proof-diagnostics` against the ZKSec Haskell fork |
 
 For specialist settings and maintenance tools, see [REFERENCE.md](REFERENCE.md).
 For certification, CI, and debugging policy, see [TESTING.md](../TESTING.md).

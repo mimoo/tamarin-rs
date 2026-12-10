@@ -77,6 +77,136 @@ proofs produced by this port. See the [compatibility notes](docs/STATUS.md#proof
   the Rust tests. See [TESTING.md](TESTING.md) for parity and browser tests,
   and the [script reference](scripts/README.md) for individual tools.
 
+## State-transition audit mode
+
+`--state-audit` is a ZKSec-branch addition — it has no counterpart in
+upstream Tamarin. It proves the selected lemmas and writes one structured
+result per lemma instead of dumping the closed theory, for auditing security
+properties over on-chain state transitions in CI:
+
+```sh
+tamarin-rs --state-audit=state-audit.json --quit-on-warning model.spthy
+```
+
+`--state-audit` implies `--prove`, replaces the theory dump and the
+`summary of summaries:` block with the report, and classifies each lemma by
+what the result MEANS rather than by the raw prover verdict — the same solved
+trace is a counterexample to an `all-traces` safety property and a witness for
+an `exists-trace` executability one:
+
+- `property_verified`: an `all-traces` safety property was proved;
+- `counterexample`: an `all-traces` safety property was falsified by a trace;
+- `witness_found`: an `exists-trace` executability or attack witness exists;
+- `no_witness`: an `exists-trace` property was conclusively falsified;
+- `incomplete`, `undetermined`, `unfinishable`, `invalidated`, `error`: the
+  audit established nothing.
+
+The process exits `0` when every selected lemma holds, `2` when a selected
+lemma is falsified, `3` for an otherwise inconclusive audit, and `1` for a run
+that failed outright. `--prove` / `--lemma` narrow the audit exactly as they
+narrow the prover; a lemma outside the filter is absent from the report rather
+than reported as inconclusive. Each theory also gets a JSON trace file (named
+in its `trace_file` field) so a reported counterexample has a trace to point
+at; an explicit `--output-json` overrides the derived path.
+
+The mode mirrors the `--state-audit` of our Haskell fork so the two binaries
+emit the same schema and the same exit codes;
+`scripts/zksec_report_gate.sh` runs both over the same theories and compares.
+Object-key ORDER is not part of that schema — aeson does not preserve the
+written order and `serde_json` sorts — so compare the two through a JSON
+reader (`jq -S`), never byte-for-byte.
+
+## Partial-proof diagnostics
+
+`--proof-diagnostics` is the other ZKSec-branch report mode. It checks the
+proof text a theory already carries WITHOUT handing its `sorry` nodes to the
+autoprover, and reports every proof state left open:
+
+```sh
+tamarin-rs --proof-diagnostics=proof-diagnostics.json --lemma=my_partial_lemma model.spthy
+```
+
+For each explicit `sorry`, unreplayable step, or lemma with no proof at all it
+records the lemma and proof-tree path, the stored step that failed (when there
+was one), the current guarded formulas and open goals, the proof methods that
+apply at that exact state, and the whole constraint system. The console prints
+all of that but the constraint system; the report file carries everything.
+
+The process exits `0` for a complete checked proof and `4` when proof states
+remain — deliberately neither of the audit's `2`/`3`, so a CI job can tell
+"this proof is unfinished" from "this property is false" by exit code alone.
+
+Select with `--lemma`, not `--prove`: `--prove` hands the very `sorry` nodes
+this mode reports to the autoprover, so the combination is refused — as is
+`--proof-diagnostics` with `--state-audit`, since the two answer opposite
+questions. Both refusals carry the Haskell fork's message and exit 1.
+
+`scripts/zksec_report_gate.sh` gates this mode against the Haskell fork too.
+
+## Per-lemma proof budget
+
+`--lemma-timeout=SECONDS` is a ZKSec-branch addition with no counterpart in
+upstream Tamarin or in our Haskell fork — neither has a per-lemma wall-clock
+budget. It gives each targeted lemma at most that much proof search; a lemma
+still running when its budget expires is cut short, reported
+`analysis incomplete`, and **the run continues with the next lemma**:
+
+```sh
+tamarin-rs --prove --lemma-timeout=30 model.spthy
+```
+
+Without it, one non-converging lemma blocks the whole file and every other
+result in it is lost — you learn nothing about the lemmas that would have
+finished. That is the failure mode the flag exists to remove, and it is the
+difference between "this model has a problem somewhere" and "these four
+lemmas are fine, this one does not converge".
+
+Notes:
+
+- **Absent, it changes nothing.** No budget is installed and the search runs
+  unbounded, which is the HS-faithful default. A cut only ever happens because
+  you asked for one.
+- **A cut is never a verdict.** The lemma reports `analysis incomplete`, so an
+  overrunning lemma cannot be mistaken for a proved or a falsified one. Under
+  `--state-audit` it lands in the `incomplete` bucket and the process exits
+  `3`, which already means "inconclusive" there — distinguishable from the `2`
+  that means "this property is false".
+- **The budget is per lemma, not per run.** A lemma's position in the file does
+  not eat into its budget.
+- **It bounds proof search, not theory loading.** A theory that is slow to
+  close is unaffected; the budget starts when the lemma's search does.
+- `=0` is a budget of zero seconds — already spent when the search starts, so
+  every targeted lemma comes back `analysis incomplete`. That is the
+  deterministic way to exercise the path (`tests/lemma_timeout.rs` uses it);
+  omit the flag to run unbounded.
+- It composes with `--bound=N`, which cuts by proof DEPTH rather than by wall
+  clock. Depth is reproducible but hard to choose; a time budget is the one you
+  want when the question is "is this lemma going to finish at all?".
+
+## Ablations without duplicate files
+
+An ablation -- running a theory as if one transition or assumption did not
+exist -- otherwise costs a near-duplicate copy of the whole file, which drifts
+from its original the moment either is edited.
+
+```sh
+tamarin-rs --without-restriction=SomeAssumption --prove theory.spthy
+tamarin-rs --without-rule=SomeTransition       --prove theory.spthy
+```
+
+Both drop the named item after parsing and before elaboration, are `=`-only,
+`global`, and repeatable. A theory using neither is byte-identical to before.
+
+**A name that matches nothing is a hard error, not a silent no-op.** An
+ablation that quietly removed nothing would report the *unablated* verdict
+under a command line claiming to have ablated, and the reader would draw the
+opposite conclusion from the one the evidence supports.
+
+One caution about ablations generally: removing an assumption always falsifies
+the property that rested on it. That is arithmetic, not a finding. An ablation
+is evidence only when the assumption it removes is independently justified --
+otherwise the counterexample is just the flag you passed.
+
 ## License
 
 All contributions are considered MIT-licensed by default. However, code derived
