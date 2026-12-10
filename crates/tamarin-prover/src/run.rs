@@ -1023,6 +1023,8 @@ struct ClosedOutcome {
     results: Vec<LemmaResult>,
     proved_lemmas: Vec<tamarin_theory::pretty_theory::ProvedLemma>,
     trace_systems: Vec<(String, System)>,
+    /// ZKSec `--proof-diagnostics` only; empty in every other mode.
+    diagnostics: crate::proof_diagnostics::TheoryDiagnostics,
 }
 
 /// The CLI half of HS `constructAutoProver` (TheoryLoader.hs).
@@ -1072,15 +1074,17 @@ fn prove_theory(
     opts: &TheoryLoadOptions,
 ) -> Result<ClosedOutcome, RunError> {
     let want_traces = wants_trace_output(args);
+    let want_diagnostics = args.proof_diagnostics.is_some();
     let is_target = |lemma: &tamarin_theory::theory::Lemma| {
         opts.prove_mode && lemma_matches(&opts.lemma_names, &lemma.name)
     };
     let has_target = st.theory.lemmas().any(is_target);
-    if !has_target && !st.theory.lemmas().any(|lemma| lemma.proof.is_some()) {
+    if !has_target && !want_diagnostics && !st.theory.lemmas().any(|lemma| lemma.proof.is_some()) {
         return Ok(ClosedOutcome {
             results: skipped_results(&st.theory),
             proved_lemmas: Vec::new(),
             trace_systems: Vec::new(),
+            diagnostics: Vec::new(),
         });
     }
 
@@ -1127,28 +1131,72 @@ fn prove_theory(
         (proved, result, lemma_traces)
     };
 
-    // `--lemma-timeout=SECONDS`: cap each targeted lemma's search.
-    // `map_lemma_proofs` captures `ProofTimeLimit::current()` and installs a
-    // fresh deadline per lemma on whichever worker proves it, so lemmas run in
-    // parallel without truncating siblings. Absent the flag no guard is
-    // installed and search stays unbounded (the HS-faithful default).
-    let _lemma_deadline = args.lemma_timeout.map(|secs| {
-        tamarin_theory::constraint::solver::search::ProofDeadlineGuard::set_ms(
-            u64::from(secs).saturating_mul(1_000),
-        )
-    });
-    // The session joins active proofs and returns results in declaration order.
-    let lemma_results =
-        session.map_lemma_proofs(|lemma| is_target(lemma).then_some(target_bound), render)?;
     let mut outcome = ClosedOutcome {
         results: Vec::new(),
         proved_lemmas: Vec::new(),
         trace_systems: Vec::new(),
+        diagnostics: Vec::new(),
     };
-    for (proved, result, traces) in lemma_results {
-        outcome.proved_lemmas.push(proved);
-        outcome.results.push(result);
-        outcome.trace_systems.extend(traces);
+    if want_diagnostics {
+        // ZKSec `--proof-diagnostics`: replay every lemma without auto-proving,
+        // collecting open proof states for lemmas selected by `--lemma`.
+        use rayon::prelude::*;
+        let lemmas: Vec<&tamarin_theory::theory::Lemma> = st.theory.lemmas().collect();
+        let diag_results: Vec<_> = lemmas
+            .par_iter()
+            .map(|l| -> Result<_, RunError> {
+                let collect_diagnostics = lemma_matches(&opts.lemma_names, &l.name);
+                let (root, states) = if collect_diagnostics {
+                    tamarin_theory::prove::check_and_extend_lemma_with_diagnostics(
+                        &session,
+                        &l.name,
+                        usize::MAX,
+                    )?
+                } else {
+                    (
+                        tamarin_theory::prove::check_and_extend_lemma_in_session(
+                            &session,
+                            &l.name,
+                            usize::MAX,
+                        )?,
+                        Vec::new(),
+                    )
+                };
+                let (proved, result, traces) = render(l, root);
+                let lemma_diag = crate::proof_diagnostics::LemmaDiagnostics {
+                    lemma: l.name.clone(),
+                    states,
+                };
+                Ok((proved, result, traces, lemma_diag))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (proved, result, traces, ld) in diag_results {
+            outcome.proved_lemmas.push(proved);
+            outcome.results.push(result);
+            outcome.trace_systems.extend(traces);
+            if !ld.states.is_empty() {
+                outcome.diagnostics.push(ld);
+            }
+        }
+    } else {
+        // `--lemma-timeout=SECONDS`: cap each targeted lemma's search.
+        // `map_lemma_proofs` captures `ProofTimeLimit::current()` and installs a
+        // fresh deadline per lemma on whichever worker proves it, so lemmas run in
+        // parallel without truncating siblings. Absent the flag no guard is
+        // installed and search stays unbounded (the HS-faithful default).
+        let _lemma_deadline = args.lemma_timeout.map(|secs| {
+            tamarin_theory::constraint::solver::search::ProofDeadlineGuard::set_ms(
+                u64::from(secs).saturating_mul(1_000),
+            )
+        });
+        // The session joins active proofs and returns results in declaration order.
+        let lemma_results =
+            session.map_lemma_proofs(|lemma| is_target(lemma).then_some(target_bound), render)?;
+        for (proved, result, traces) in lemma_results {
+            outcome.proved_lemmas.push(proved);
+            outcome.results.push(result);
+            outcome.trace_systems.extend(traces);
+        }
     }
     Ok(outcome)
 }
@@ -1158,6 +1206,26 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
     if args.diff {
         return Err(RunError::Regular(
             "--diff (observational equivalence) is not yet ported to the Rust prover.".to_string(),
+        ));
+    }
+    // The two ZKSec report modes both replace the theory dump with their own
+    // document, and they answer opposite questions — one proves, the other
+    // refuses to.  Same message and same rc 1 as the Haskell fork's `die`,
+    // so a script gets the same answer from either binary.
+    if args.state_audit.is_some() && args.proof_diagnostics.is_some() {
+        return Err(RunError::Regular(
+            "--state-audit and --proof-diagnostics cannot be used together".to_string(),
+        ));
+    }
+    // `--prove` hands the very `sorry` nodes this mode reports to the
+    // autoprover (`replaceSorryProver`), so the combination would report a
+    // complete proof BECAUSE it completed it.  `--lemma` narrows without
+    // proving.
+    if args.proof_diagnostics.is_some() && args.prove_mode {
+        return Err(RunError::Regular(
+            "--proof-diagnostics checks the supplied partial proof; use --lemma to select \
+             lemmas instead of --prove"
+                .to_string(),
         ));
     }
     // `--stop-on-trace` selects HS's `SolutionExtractor` (Theory/Proof.hs,
@@ -1170,6 +1238,9 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
         return Err(RunError::Regular("no input files given".to_string()));
     }
     let mut file_results: Vec<FileResult> = Vec::new();
+    // Parallel to `file_results`; empty entries in every mode but
+    // `--proof-diagnostics`.
+    let mut file_diagnostics: Vec<crate::proof_diagnostics::TheoryDiagnostics> = Vec::new();
     // `--parse-only` docs, buffered and printed AFTER the file loop: HS
     // (Batch.hs) runs `mapM (processThy "") inFiles` to completion
     // BEFORE the `mapM_ (putStrLn . renderDoc) docs` — so a parse error in a
@@ -1362,12 +1433,6 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
 
         let st = close_theory(&opts, parsed, in_file).map_err(|e| RunError::load(e, in_file))?;
         if opts.precompute_only_mode {
-            // HS `--precompute-only` (Batch.hs): the file's
-            // doc is `ppWf report $--$ prettyPrecomputation thy''` — the
-            // wellformedness WARNING line and a compact 3-line stats
-            // overview — NOT the full closed theory.  The stats need the
-            // closed theory's guarded formulas and saturated sources,
-            // which HS's lazy renderDoc forces in the print phase below.
             precompute_pending.push(st);
             continue;
         }
@@ -1377,10 +1442,6 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
         // branch, before the theory is rendered.
         if wants_trace_output(args) {
             let json_target = audit_trace_target(args, in_file);
-            // A DERIVED audit target can name a directory nothing has created
-            // yet, and HS's audit mode `createDirectoryIfMissing True`s it. An
-            // explicit `--output-json` keeps upstream's unguarded write, so a
-            // missing directory there is still its IOException.
             if args.trace_json.is_none()
                 && let Some(t) = &json_target
                 && let Err(io) = ensure_parent_dir(t)
@@ -1398,7 +1459,7 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
         // theory and the summary, and its audit branch runs before the
         // `writeOutput` one — so `-o`/`-O` are inert here and the expensive
         // `prettyClosedTheory` is never built. The report replaces both.
-        if args.state_audit.is_none() {
+        if args.state_audit.is_none() && args.proof_diagnostics.is_none() {
             let wf_block = tamarin_theory::pretty_theory::format_wf_block(&st.wf_report);
             let body = tamarin_theory::pretty_theory::pretty_closed_theory(
                 &st.theory,
@@ -1423,6 +1484,7 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
             }
         }
 
+        file_diagnostics.push(closed.diagnostics);
         file_results.push(FileResult {
             in_file: in_file.clone(),
             out_file: out_path_for(args, in_file),
@@ -1512,6 +1574,38 @@ fn run_batch(args: &Args) -> Result<i32, RunError> {
                 println!("{}", doc);
             }
         }
+    } else if let Some(report_file) = &args.proof_diagnostics {
+        // ZKSec `--proof-diagnostics`: like the audit, the report REPLACES
+        // the theory dump and the `summary of summaries:` block, and its own
+        // verdict decides the exit code.
+        let tally = crate::proof_diagnostics::tally(&file_diagnostics);
+        let report = crate::proof_diagnostics::report(&file_results, &file_diagnostics, &tally);
+        if let Err(io) = ensure_parent_dir(report_file) {
+            return Err(RunError::GhcException(io));
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .expect("the report is built from owned strings and numbers — it always serialises");
+        if let Err(e) = fs::write(report_file, format!("{body}\n")) {
+            return Err(RunError::GhcException(write_io_exception(
+                report_file,
+                "withBinaryFile",
+                &e,
+            )));
+        }
+        println!("{}", crate::proof_diagnostics::headline(&tally));
+        for (file, theory) in file_results.iter().zip(&file_diagnostics) {
+            for lemma in theory {
+                for state in &lemma.states {
+                    for line in
+                        crate::proof_diagnostics::console_lines(&file.in_file, &lemma.lemma, state)
+                    {
+                        println!("{line}");
+                    }
+                }
+            }
+        }
+        println!("proof diagnostics report: {}", report_file);
+        return Ok(crate::proof_diagnostics::exit_code(&tally));
     } else if let Some(audit_file) = &args.state_audit {
         // ZKSec `--state-audit`: the report REPLACES the `summary of
         // summaries:` block (the Haskell fork's `compactOutputMode` renders
