@@ -1128,6 +1128,16 @@ fn prove_theory(
         (proved, result, lemma_traces)
     };
 
+    // `--lemma-timeout=SECONDS`: cap each targeted lemma's search.
+    // `map_lemma_proofs` captures `ProofTimeLimit::current()` and installs a
+    // fresh deadline per lemma on whichever worker proves it, so lemmas run in
+    // parallel without truncating siblings. Absent the flag no guard is
+    // installed and search stays unbounded (the HS-faithful default).
+    let _lemma_deadline = args.lemma_timeout.map(|secs| {
+        tamarin_theory::constraint::solver::search::ProofDeadlineGuard::set_ms(
+            u64::from(secs).saturating_mul(1_000),
+        )
+    });
     // The session joins active proofs and returns results in declaration order.
     let lemma_results =
         session.map_lemma_proofs(|lemma| is_target(lemma).then_some(target_bound), render)?;
