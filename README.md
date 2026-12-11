@@ -215,11 +215,12 @@ interactively without reloading the theory on every command:
 
 ```sh
 tamarin-rs session start model.spthy --lemma=my_lemma
-tamarin-rs session frontier
+tamarin-rs session frontier --limit=20
 tamarin-rs session show n0
-tamarin-rs session methods --frontier --match="KU\\(~k" --json
+tamarin-rs session methods --frontier --match='!KU( ~k )' --first --json
 tamarin-rs session submit n0:0
-tamarin-rs session auto --frontier --timeout=30
+tamarin-rs session submit-auto --frontier -p 'St_1(' -p '!KU( ~k )' --max-steps=64 --timeout=15
+tamarin-rs session auto --frontier --timeout=10
 tamarin-rs session checkpoint before_split
 tamarin-rs session rollback before_split
 tamarin-rs session export -o=model_proof.spthy
@@ -228,15 +229,26 @@ tamarin-rs session stop
 
 Key properties:
 
-- **Stable, monotonic node IDs (`n0`, `n1`, ...)** across `submit`, `auto`,
-  `reset`, and `rollback`; evicted or rolled-back IDs are never reused.
+- **Stable, monotonic node IDs (`n0`, `n1`, ...)** across `submit`,
+  `submit-auto`, `auto`, `reset`, and `rollback`; evicted or rolled-back IDs
+  are never reused.
+- **Fixed-string filtering and caps:** `--match` on `frontier` and `methods`
+  matches fixed substrings by default (pass `--regex` for regular expressions),
+  with `--first` and `--limit=N` to keep wide-frontier output concise.
 - **Parallel batch stepping:** `submit n1:0 n2:1` (or `submit --stdin` piped
-  from `methods --frontier --json | jq`) computes independent proof steps in
-  parallel via Rayon and pooled Maude, then commits sequentially with
-  optimistic validation.
-- **Bounded autoprove grafting:** `auto` runs the Rust prover on open leaves
-  with `SysRetention::KeepAll`, so grafted subtrees stay inspectable and
-  steppable via `show`, `methods`, `submit`, and `reset`.
+  from `methods --frontier --first --json | jq -r '.rows[] | "\(.node):\(.idx)"'`)
+  computes independent proof steps in parallel via Rayon and pooled Maude, then
+  commits sequentially with optimistic validation.
+- **Pattern-guided macro steps (`submit-auto`):** repeatedly applies a
+  prioritized list of `-p` method matchers across target subtrees in parallel,
+  stops early if the lemma is decided, and stops cleanly on leaves where no
+  pattern matches (pass `--only-closed` to discard partial expansions).
+- **Bounded autoprove grafting (`auto`):** splits its total `--timeout` across
+  targets, stops early when the lemma becomes decided, honors global
+  `-b`/`--bound` as `--depth`, and discards timed-out incomplete runs unless
+  `--depth` or `--keep-partial` is passed. All grafted nodes keep their
+  constraint systems (`SysRetention::KeepAll`) so partially closed subtrees
+  stay inspectable and steppable.
 - **Replayable export:** `export -o=proof.spthy` writes the full closed theory
   (preserving untouched lemmas' stored proofs) for independent replay under
   `tamarin-prover`.
