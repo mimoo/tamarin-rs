@@ -26,8 +26,9 @@ use tamarin_theory::constraint::solver::proof_method::{
     exec_proof_method, is_applicable_for_display, is_finished, ProofMethod,
 };
 use tamarin_theory::constraint::solver::search::{
-    candidate_methods_with_expl, node_status_of, proof_status, rollup_status, NodeStatus,
-    ProofAnnotation, ProofDeadlineGuard, ProofNode, ProofStatus, SysRetention,
+    candidate_methods_with_expl, deadline_reached, node_status_of, proof_status, rollup_status,
+    DeadlineGuard, NodeStatus, ProofAnnotation, ProofDeadlineGuard, ProofNode, ProofStatus,
+    SysRetention,
 };
 use tamarin_theory::constraint::system::System;
 use tamarin_theory::pretty_formula::pretty_guarded_rendered;
@@ -716,7 +717,8 @@ impl SessionEngine {
                                 step.method_label, step.node_label
                             )
                         })?;
-                    let (status, children) = build_children(&worker_ctx, &step.method, cases)?;
+                    let (status, children) = build_children(&worker_ctx, &step.method, cases)?
+                        .ok_or_else(|| "step interrupted by deadline".to_string())?;
                     drop(worker_ctx);
                     drop(lease);
                     Ok((step, status, children))
@@ -949,6 +951,7 @@ impl SessionEngine {
                 let mut steps_applied = 0usize;
                 let mut limit_hit: Option<&'static str> = None;
 
+                let _active_deadline = DeadlineGuard::install(deadline);
                 expand_pattern_node(
                     &mut subtree,
                     &worker_ctx,
@@ -962,6 +965,7 @@ impl SessionEngine {
                     found_trace,
                     &mut limit_hit,
                 )?;
+                drop(_active_deadline);
 
                 drop(worker_ctx);
                 drop(lease);
@@ -1660,9 +1664,17 @@ fn expand_pattern_node(
     let Some(cases) = exec_proof_method(ctx, &method, sys)
         .map_err(|e| format!("exec method in submit-auto: {e}"))?
     else {
+        if deadline_reached() && limit_hit.is_none() {
+            *limit_hit = Some("timeout");
+        }
         return Ok(());
     };
-    let (status, children) = build_children(ctx, &method, cases)?;
+    let Some((status, children)) = build_children(ctx, &method, cases)? else {
+        if limit_hit.is_none() {
+            *limit_hit = Some("timeout");
+        }
+        return Ok(());
+    };
     node.method = method;
     node.children = children;
     node.status = status;
@@ -1927,12 +1939,15 @@ fn build_children(
     ctx: &ProofContext,
     method: &ProofMethod,
     cases: Vec<(String, System)>,
-) -> Result<(NodeStatus, BTreeMap<String, ProofNode>), String> {
+) -> Result<Option<(NodeStatus, BTreeMap<String, ProofNode>)>, String> {
     if cases.is_empty() {
-        return Ok((empty_case_status(method), BTreeMap::new()));
+        return Ok(Some((empty_case_status(method), BTreeMap::new())));
     }
     let mut children = BTreeMap::new();
     for (name, sys) in cases {
+        if deadline_reached() {
+            return Ok(None);
+        }
         let (status, leaf_method) =
             match is_finished(ctx, &sys).map_err(|e| format!("is_finished failed: {e}"))? {
                 Some(r) => (node_status_of(&r), ProofMethod::Finished(r)),
@@ -1948,7 +1963,7 @@ fn build_children(
             },
         );
     }
-    Ok((rollup_status(&children), children))
+    Ok(Some((rollup_status(&children), children)))
 }
 
 fn ranked_applicable_methods(

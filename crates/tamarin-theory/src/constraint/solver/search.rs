@@ -507,12 +507,12 @@ pub fn deadline_reached() -> bool {
 
 /// Install a search deadline on this thread, restoring the previous one on
 /// drop.
-struct DeadlineGuard {
+pub struct DeadlineGuard {
     previous: Option<std::time::Instant>,
 }
 
 impl DeadlineGuard {
-    fn install(deadline: Option<std::time::Instant>) -> Self {
+    pub fn install(deadline: Option<std::time::Instant>) -> Self {
         Self {
             previous: DEADLINE.with(|cell| cell.replace(deadline)),
         }

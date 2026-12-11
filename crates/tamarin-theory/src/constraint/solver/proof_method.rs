@@ -219,6 +219,9 @@ pub fn exec_proof_method(
             };
             let mut simplified = Vec::new();
             for (name, sys, seed) in cases {
+                if crate::constraint::solver::search::deadline_reached() {
+                    return Ok(None);
+                }
                 for s in crate::constraint::solver::simplify::simplify_system_with_fanout_seeded(
                     ctx, sys, seed,
                 )? {
