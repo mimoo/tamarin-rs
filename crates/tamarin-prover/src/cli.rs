@@ -122,6 +122,8 @@ pub enum Subcommand {
     Test,
     /// Internal parser-backed dependency manifest used by test harnesses.
     InputManifest,
+    /// `session` — stateful interactive proof-tree CLI/REPL (ZKSec addition).
+    Session,
 }
 
 /// `--image-format`: the interactive graph image format (HS
@@ -245,6 +247,9 @@ pub struct Args {
     pub interface: Option<String>,
     pub image_format: Option<ImageFormat>,
     pub data_dir: Option<String>,
+
+    /// `session` subcommand arguments (ZKSec stateful proof-tree CLI).
+    pub session: Option<crate::session::SessionArgs>,
 }
 
 /// Theory-load flags, shared by batch and interactive (HS's interactive mode
@@ -610,6 +615,9 @@ enum Cmd {
         #[arg(value_name = "FILE")]
         file: String,
     },
+
+    /// Stateful interactive proof-tree session for stepping hard proofs
+    Session(crate::session::SessionArgs),
 }
 
 /// Positive-integer parser for `--processors` / `--maude-processes`.
@@ -858,6 +866,10 @@ pub fn parse_args(raw: &[String]) -> Result<Args, clap::Error> {
         Some(Cmd::InputManifest { file }) => {
             args.subcommand = Subcommand::InputManifest;
             args.in_files = vec![file];
+        }
+        Some(Cmd::Session(session_args)) => {
+            args.subcommand = Subcommand::Session;
+            args.session = Some(session_args);
         }
     }
     Ok(args)

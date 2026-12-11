@@ -67,7 +67,7 @@ impl std::error::Error for RunError {}
 
 impl RunError {
     /// The batch rendering of a shared-pipeline failure for `in_file`.
-    fn load(error: LoadError, in_file: &str) -> Self {
+    pub(crate) fn load(error: LoadError, in_file: &str) -> Self {
         match error {
             LoadError::Exception(message) => Self::GhcException(message),
             LoadError::UnsupportedInput(report) => Self::UnsupportedInput {
@@ -192,6 +192,13 @@ pub fn run(args: &Args) -> Result<i32, RunError> {
         Subcommand::Variants => run_variants(args),
         Subcommand::Test => run_test(args),
         Subcommand::InputManifest => run_input_manifest(args),
+        Subcommand::Session => {
+            let sargs = args
+                .session
+                .as_ref()
+                .ok_or_else(|| RunError::Regular("missing session subcommand".into()))?;
+            crate::session::run_session(args, sargs)
+        }
     }
 }
 
@@ -668,6 +675,22 @@ fn stop_on_trace_cut(
     }
 }
 
+pub(crate) fn ensure_maude_for_args(args: &Args, maude_path: &str) -> (bool, String) {
+    ensure_maude(args, maude_path)
+}
+
+pub(crate) fn build_info_for_maude(
+    maude_version: Option<String>,
+) -> tamarin_theory::pretty_theory::BuildInfo {
+    tamarin_theory::pretty_theory::BuildInfo {
+        tamarin_version: crate::cli::VERSION.to_string(),
+        maude_version: maude_version.unwrap_or_else(|| "unknown".to_string()),
+        git_revision: crate::cli::GIT_REV.to_string(),
+        git_branch: crate::cli::GIT_BRANCH.to_string(),
+        compiled_at: crate::cli::BUILD_TIMESTAMP.to_string(),
+    }
+}
+
 /// HS `ensureMaude` (Console.hs) on `maude_path`, reporting the name HS
 /// would: the `--with-maude` value, else the default's basename.
 fn ensure_maude(args: &Args, maude_path: &str) -> (bool, String) {
@@ -785,7 +808,7 @@ fn ensure_parent_dir(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_file_with_dirs(path: &str, body: &str) -> Result<(), String> {
+pub(crate) fn write_file_with_dirs(path: &str, body: &str) -> Result<(), String> {
     ensure_parent_dir(path)?;
     fs::write(path, body).map_err(|e| write_io_exception(path, "withFile", &e))
 }
@@ -950,7 +973,10 @@ fn write_output_traces(
 /// record from the parsed argv.  clap has already validated the enum-valued
 /// flags (`--stop-on-trace`, `--partial-evaluation`, `--output-module`), so
 /// only `--heuristic=` (an explicit empty ranking) can still fail here.
-fn mk_theory_load_options(args: &Args, maude_path: String) -> Result<TheoryLoadOptions, RunError> {
+pub(crate) fn mk_theory_load_options(
+    args: &Args,
+    maude_path: String,
+) -> Result<TheoryLoadOptions, RunError> {
     // A bare `--heuristic` records the default `s` in `parse_args`; only an
     // explicit `--heuristic=` reaches this with an empty ranking list.
     if args.heuristic.as_deref() == Some("") {
@@ -1030,6 +1056,12 @@ struct ClosedOutcome {
 /// The CLI half of HS `constructAutoProver` (TheoryLoader.hs).
 /// When `--heuristic` is given it OVERRIDES the per-lemma / theory
 /// heuristic for every lemma (HS `selectHeuristic`, Theory/Proof.hs).
+pub(crate) fn cli_heuristic_from_opts(
+    opts: &TheoryLoadOptions,
+) -> tamarin_theory::prove::CliHeuristic {
+    cli_heuristic(opts)
+}
+
 fn cli_heuristic(opts: &TheoryLoadOptions) -> tamarin_theory::prove::CliHeuristic {
     tamarin_theory::prove::CliHeuristic {
         raw: opts.heuristic.clone(),
@@ -1662,7 +1694,7 @@ fn init_rayon_pool(args: &Args) {
         .build_global();
 }
 
-fn default_maude_path() -> String {
+pub(crate) fn default_maude_path() -> String {
     for c in ["/usr/local/bin/maude", "/usr/bin/maude"] {
         if std::path::Path::new(c).exists() {
             return c.to_string();

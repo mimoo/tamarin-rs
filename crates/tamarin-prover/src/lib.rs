@@ -9,6 +9,7 @@ pub mod cli;
 mod probe;
 pub mod proof_diagnostics;
 pub mod run;
+pub mod session;
 pub mod state_audit;
 
 pub use cli::{parse_args, Args};

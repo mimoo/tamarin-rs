@@ -1432,10 +1432,13 @@ version = "1.13.0"
 dependencies = [
  "clap",
  "codespan-reporting",
+ "fancy-regex",
  "libc",
+ "parking_lot",
  "rayon",
  "rustfs-mimalloc",
  "rustfs-mimalloc-sys",
+ "serde",
  "serde_json",
  "sysinfo",
  "tamarin-accountability",

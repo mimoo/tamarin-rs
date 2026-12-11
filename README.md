@@ -207,6 +207,40 @@ the property that rested on it. That is arithmetic, not a finding. An ablation
 is evidence only when the assumption it removes is independently justified --
 otherwise the counterexample is just the flag you passed.
 
+## Interactive proof sessions (`session`)
+
+`tamarin-rs session` keeps one closed theory and proof tree alive in a detached
+Unix-socket daemon so an agent or script can step hard, stalling proofs
+interactively without reloading the theory on every command:
+
+```sh
+tamarin-rs session start model.spthy --lemma=my_lemma
+tamarin-rs session frontier
+tamarin-rs session show n0
+tamarin-rs session methods --frontier --match="KU\\(~k" --json
+tamarin-rs session submit n0:0
+tamarin-rs session auto --frontier --timeout=30
+tamarin-rs session checkpoint before_split
+tamarin-rs session rollback before_split
+tamarin-rs session export -o=model_proof.spthy
+tamarin-rs session stop
+```
+
+Key properties:
+
+- **Stable, monotonic node IDs (`n0`, `n1`, ...)** across `submit`, `auto`,
+  `reset`, and `rollback`; evicted or rolled-back IDs are never reused.
+- **Parallel batch stepping:** `submit n1:0 n2:1` (or `submit --stdin` piped
+  from `methods --frontier --json | jq`) computes independent proof steps in
+  parallel via Rayon and pooled Maude, then commits sequentially with
+  optimistic validation.
+- **Bounded autoprove grafting:** `auto` runs the Rust prover on open leaves
+  with `SysRetention::KeepAll`, so grafted subtrees stay inspectable and
+  steppable via `show`, `methods`, `submit`, and `reset`.
+- **Replayable export:** `export -o=proof.spthy` writes the full closed theory
+  (preserving untouched lemmas' stored proofs) for independent replay under
+  `tamarin-prover`.
+
 ## License
 
 All contributions are considered MIT-licensed by default. However, code derived
