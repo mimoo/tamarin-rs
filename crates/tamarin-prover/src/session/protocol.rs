@@ -15,6 +15,9 @@ pub(crate) enum Request {
     },
     Frontier {
         all: bool,
+        pattern: Option<String>,
+        regex: bool,
+        limit: Option<usize>,
     },
     Nodes,
     Show {
@@ -24,15 +27,30 @@ pub(crate) enum Request {
         nodes: Vec<String>,
         frontier: bool,
         pattern: Option<String>,
+        regex: bool,
+        first: bool,
+        limit: Option<usize>,
     },
     Submit {
         steps: Vec<SubmitPair>,
+    },
+    SubmitAuto {
+        nodes: Vec<String>,
+        frontier: bool,
+        patterns: Vec<String>,
+        regex: bool,
+        max_steps: usize,
+        max_depth: usize,
+        timeout_secs: Option<u64>,
+        only_closed: bool,
     },
     Auto {
         nodes: Vec<String>,
         frontier: bool,
         depth: Option<usize>,
         timeout_secs: Option<u64>,
+        node_timeout_secs: Option<u64>,
+        keep_partial: bool,
     },
     Reset {
         node: String,
@@ -71,6 +89,7 @@ pub(crate) enum ResponsePayload {
     Show(ShowInfo),
     Methods(MethodsInfo),
     Submit(SubmitInfo),
+    SubmitAuto(SubmitAutoInfo),
     Auto(AutoInfo),
     Reset(ResetInfo),
     Checkpoint(CheckpointInfo),
@@ -114,6 +133,7 @@ pub(crate) struct FrontierInfo {
     pub verdict: String,
     pub decided: bool,
     pub unfinishable_leaves: usize,
+    pub total_rows: usize,
     pub rows: Vec<FrontierRow>,
 }
 
@@ -159,6 +179,7 @@ pub(crate) struct MethodRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct MethodsInfo {
     pub lemma: String,
+    pub total_rows: usize,
     pub rows: Vec<MethodRow>,
 }
 
@@ -206,17 +227,44 @@ pub(crate) struct SubmitInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SubmitAutoTargetOutcome {
+    pub node: String,
+    pub lemma: String,
+    pub committed: bool,
+    pub status: String,
+    pub steps_applied: usize,
+    pub new_open_nodes: Vec<String>,
+    pub stop_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SubmitAutoInfo {
+    pub results: Vec<SubmitAutoTargetOutcome>,
+    pub targets_closed: usize,
+    pub total_steps_applied: usize,
+    pub stopped_reason: Option<String>,
+    pub lemma: String,
+    pub verdict: String,
+    pub decided: bool,
+    pub open_obligations: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AutoTargetOutcome {
     pub node: String,
     pub lemma: String,
+    pub committed: bool,
     pub status: String,
     pub new_open_nodes: Vec<String>,
     pub steps_added: usize,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AutoInfo {
     pub results: Vec<AutoTargetOutcome>,
+    pub skipped_targets: usize,
+    pub stopped_reason: Option<String>,
     pub lemma: String,
     pub verdict: String,
     pub decided: bool,

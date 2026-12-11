@@ -27,11 +27,17 @@ use crate::run::{
     mk_theory_load_options, write_file_with_dirs, RunError,
 };
 use crate::session::daemon::{send_request, serve, DEFAULT_IDLE_TIMEOUT_SECS};
-use crate::session::engine::SessionEngine;
+use crate::session::engine::{
+    SessionEngine, DEFAULT_SUBMIT_AUTO_MAX_DEPTH, DEFAULT_SUBMIT_AUTO_MAX_STEPS,
+};
 use crate::session::protocol::{
     AutoInfo, CheckpointInfo, FrontierInfo, HistoryEntry, MethodsInfo, NodesInfo, Request,
-    ResetInfo, Response, ResponsePayload, ShowInfo, StatusInfo, SubmitInfo, SubmitPair,
+    ResetInfo, Response, ResponsePayload, ShowInfo, StatusInfo, SubmitAutoInfo, SubmitInfo,
+    SubmitPair,
 };
+
+/// Maximum open node IDs displayed inline per target in human-readable `auto` / `submit-auto` output.
+const MAX_INLINE_OPEN_IDS: usize = 8;
 
 /// Default short Unix-domain socket path (well under Linux's 108-byte `sun_path` limit).
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/tamarin-session.sock";
@@ -92,6 +98,18 @@ pub enum SessionCmd {
         /// Include plain `sorry` siblings even when the lemma is already decided
         #[arg(long)]
         all: bool,
+
+        /// Keep only open leaves whose branch path contains TEXT (or regex with --regex)
+        #[arg(long = "match", value_name = "TEXT")]
+        pattern: Option<String>,
+
+        /// Interpret --match as a regular expression instead of a fixed substring
+        #[arg(long)]
+        regex: bool,
+
+        /// Return at most N frontier rows
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
     },
 
     /// List every checked node in the active lemma's proof tree
@@ -113,9 +131,21 @@ pub enum SessionCmd {
         #[arg(long)]
         frontier: bool,
 
-        /// Keep only methods whose rendered label matches REGEX
-        #[arg(long = "match", value_name = "REGEX")]
+        /// Keep only methods whose rendered label contains TEXT (or regex with --regex)
+        #[arg(long = "match", value_name = "TEXT")]
         pattern: Option<String>,
+
+        /// Interpret --match as a regular expression instead of a fixed substring
+        #[arg(long)]
+        regex: bool,
+
+        /// Keep only the first matching method per node
+        #[arg(long)]
+        first: bool,
+
+        /// Return at most N method rows
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
     },
 
     /// Apply one or more proof steps (`<node>:<idx>`) in parallel and commit sequentially
@@ -129,6 +159,42 @@ pub enum SessionCmd {
         stdin: bool,
     },
 
+    /// Canopy-style pattern-guided macro step: repeatedly apply prioritized method matchers
+    #[command(name = "submit-auto")]
+    SubmitAuto {
+        /// Target open node IDs (e.g. n0 n2)
+        #[arg(value_name = "NODES")]
+        nodes: Vec<String>,
+
+        /// Run on every open obligation in the active lemma's frontier
+        #[arg(long)]
+        frontier: bool,
+
+        /// Method matcher in priority order (repeatable; fixed substring by default, or regex with --regex)
+        #[arg(short = 'p', long = "pattern", value_name = "TEXT", required = true)]
+        patterns: Vec<String>,
+
+        /// Interpret --pattern values as regular expressions instead of fixed substrings
+        #[arg(long)]
+        regex: bool,
+
+        /// Maximum proof steps per target subtree (default 64)
+        #[arg(long = "max-steps", value_name = "N", default_value_t = DEFAULT_SUBMIT_AUTO_MAX_STEPS)]
+        max_steps: usize,
+
+        /// Maximum relative depth from each target node (default 16)
+        #[arg(long = "max-depth", value_name = "N", default_value_t = DEFAULT_SUBMIT_AUTO_MAX_DEPTH)]
+        max_depth: usize,
+
+        /// Total wall-clock budget in seconds across all targets (0 disables; default 30)
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+
+        /// Discard a target's expansion unless every leaf beneath it closes
+        #[arg(long = "only-closed")]
+        only_closed: bool,
+    },
+
     /// Run Tamarin's autoprover on open leaf nodes and graft the resulting subtrees
     Auto {
         /// Target open node IDs (e.g. n0 n2)
@@ -139,13 +205,21 @@ pub enum SessionCmd {
         #[arg(long)]
         frontier: bool,
 
-        /// Maximum proof depth per target node
+        /// Maximum proof depth per target node (also accepts global -b/--bound=N)
         #[arg(long, value_name = "N")]
         depth: Option<usize>,
 
-        /// Per-node search budget in seconds (defaults to 30 when --depth is absent)
+        /// Total wall-clock budget in seconds across all targets (0 disables; defaults to 30 when --depth is absent)
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
+
+        /// Per-node search budget cap in seconds (capped by remaining total --timeout)
+        #[arg(long = "node-timeout", value_name = "SECS")]
+        node_timeout: Option<u64>,
+
+        /// Retain incomplete subtrees that hit timeout (by default incomplete runs without --depth are discarded)
+        #[arg(long = "keep-partial")]
+        keep_partial: bool,
     },
 
     /// Reset a node back to an open `sorry` leaf, pruning its descendants
@@ -215,9 +289,22 @@ pub(crate) fn run_session(args: &Args, sargs: &SessionArgs) -> Result<i32, RunEr
             sargs.json,
             None,
         ),
-        SessionCmd::Frontier { all } => {
-            dispatch(&sock, &Request::Frontier { all: *all }, sargs.json, None)
-        }
+        SessionCmd::Frontier {
+            all,
+            pattern,
+            regex,
+            limit,
+        } => dispatch(
+            &sock,
+            &Request::Frontier {
+                all: *all,
+                pattern: pattern.clone(),
+                regex: *regex,
+                limit: *limit,
+            },
+            sargs.json,
+            None,
+        ),
         SessionCmd::Nodes => dispatch(&sock, &Request::Nodes, sargs.json, None),
         SessionCmd::Show { node } => dispatch(
             &sock,
@@ -229,12 +316,18 @@ pub(crate) fn run_session(args: &Args, sargs: &SessionArgs) -> Result<i32, RunEr
             nodes,
             frontier,
             pattern,
+            regex,
+            first,
+            limit,
         } => dispatch(
             &sock,
             &Request::Methods {
                 nodes: nodes.clone(),
                 frontier: *frontier,
                 pattern: pattern.clone(),
+                regex: *regex,
+                first: *first,
+                limit: *limit,
             },
             sargs.json,
             None,
@@ -243,22 +336,62 @@ pub(crate) fn run_session(args: &Args, sargs: &SessionArgs) -> Result<i32, RunEr
             let parsed = parse_submit_steps(steps, *stdin).map_err(RunError::Regular)?;
             dispatch(&sock, &Request::Submit { steps: parsed }, sargs.json, None)
         }
+        SessionCmd::SubmitAuto {
+            nodes,
+            frontier,
+            patterns,
+            regex,
+            max_steps,
+            max_depth,
+            timeout,
+            only_closed,
+        } => dispatch(
+            &sock,
+            &Request::SubmitAuto {
+                nodes: nodes.clone(),
+                frontier: *frontier,
+                patterns: patterns.clone(),
+                regex: *regex,
+                max_steps: *max_steps,
+                max_depth: *max_depth,
+                timeout_secs: *timeout,
+                only_closed: *only_closed,
+            },
+            sargs.json,
+            None,
+        ),
         SessionCmd::Auto {
             nodes,
             frontier,
             depth,
             timeout,
-        } => dispatch(
-            &sock,
-            &Request::Auto {
-                nodes: nodes.clone(),
-                frontier: *frontier,
-                depth: *depth,
-                timeout_secs: *timeout,
-            },
-            sargs.json,
-            None,
-        ),
+            node_timeout,
+            keep_partial,
+        } => {
+            let effective_depth = match (*depth, args.bound) {
+                (Some(_), Some(_)) => {
+                    return Err(RunError::Regular(
+                        "pass either --depth or --bound on `session auto`, not both".to_string(),
+                    ));
+                }
+                (Some(d), None) => Some(d),
+                (None, Some(b)) => Some(b as usize),
+                (None, None) => None,
+            };
+            dispatch(
+                &sock,
+                &Request::Auto {
+                    nodes: nodes.clone(),
+                    frontier: *frontier,
+                    depth: effective_depth,
+                    timeout_secs: *timeout,
+                    node_timeout_secs: *node_timeout,
+                    keep_partial: *keep_partial,
+                },
+                sargs.json,
+                None,
+            )
+        }
         SessionCmd::Reset { node } => dispatch(
             &sock,
             &Request::Reset { node: node.clone() },
@@ -572,6 +705,7 @@ fn handle_response(
                 ResponsePayload::Show(info) => print_show(&info),
                 ResponsePayload::Methods(info) => print_methods(&info),
                 ResponsePayload::Submit(info) => print_submit(&info),
+                ResponsePayload::SubmitAuto(info) => print_submit_auto(&info),
                 ResponsePayload::Auto(info) => print_auto(&info),
                 ResponsePayload::Reset(info) => print_reset(&info),
                 ResponsePayload::Checkpoint(info) => print_checkpoint(&info),
@@ -685,12 +819,18 @@ fn print_status(info: &StatusInfo) {
 }
 
 fn print_frontier(info: &FrontierInfo) {
+    let count_note = if info.rows.len() < info.total_rows {
+        format!(
+            "showing {} of {} matching",
+            info.rows.len(),
+            info.total_rows
+        )
+    } else {
+        format!("{} open", info.rows.len())
+    };
     println!(
-        "lemma {} ({}): {} ({} open)",
-        info.lemma,
-        info.quantifier,
-        info.verdict,
-        info.rows.len()
+        "lemma {} ({}): {} ({count_note})",
+        info.lemma, info.quantifier, info.verdict
     );
     if info.unfinishable_leaves > 0 {
         println!(
@@ -778,6 +918,13 @@ fn print_methods(info: &MethodsInfo) {
             );
         }
     }
+    if info.rows.len() < info.total_rows {
+        println!(
+            "(showing {} of {} matching method rows; increase --limit or refine --match)",
+            info.rows.len(),
+            info.total_rows
+        );
+    }
 }
 
 fn print_submit(info: &SubmitInfo) {
@@ -806,20 +953,97 @@ fn print_submit(info: &SubmitInfo) {
     );
 }
 
-fn print_auto(info: &AutoInfo) {
+fn format_open_preview(ids: &[String]) -> String {
+    if ids.len() <= MAX_INLINE_OPEN_IDS {
+        ids.join(", ")
+    } else {
+        let head = ids[..MAX_INLINE_OPEN_IDS].join(", ");
+        format!("{head}, ... (+{} more)", ids.len() - MAX_INLINE_OPEN_IDS)
+    }
+}
+
+fn print_submit_auto(info: &SubmitAutoInfo) {
     for r in &info.results {
+        if !r.committed {
+            println!(
+                "submit-auto {}: skipped ({}, {} steps)",
+                r.node, r.stop_reason, r.steps_applied
+            );
+            continue;
+        }
+        if r.new_open_nodes.is_empty() {
+            println!(
+                "submit-auto {}: {} (+{} steps, 0 open, {})",
+                r.node, r.status, r.steps_applied, r.stop_reason
+            );
+        } else {
+            println!(
+                "submit-auto {}: {} (+{} steps, {} open: [{}], {})",
+                r.node,
+                r.status,
+                r.steps_applied,
+                r.new_open_nodes.len(),
+                format_open_preview(&r.new_open_nodes),
+                r.stop_reason
+            );
+        }
+    }
+    if let Some(reason) = &info.stopped_reason {
+        println!("stopped early: {reason}");
+    }
+    println!(
+        "summary: {}/{} targets closed, +{} total steps -> lemma {}: {} ({} open)",
+        info.targets_closed,
+        info.results.len(),
+        info.total_steps_applied,
+        info.lemma,
+        info.verdict,
+        info.open_obligations
+    );
+}
+
+fn print_auto(info: &AutoInfo) {
+    let mut closed = 0usize;
+    let mut discarded = 0usize;
+    for r in &info.results {
+        if !r.committed {
+            discarded += 1;
+            println!(
+                "auto {}: {} ({} steps, {})",
+                r.node,
+                r.status,
+                r.steps_added,
+                r.note.as_deref().unwrap_or("discarded")
+            );
+            continue;
+        }
+        if r.new_open_nodes.is_empty() {
+            closed += 1;
+            println!(
+                "auto {}: {} (+{} steps, 0 open)",
+                r.node, r.status, r.steps_added
+            );
+        } else {
+            println!(
+                "auto {}: {} (+{} steps, {} open: [{}])",
+                r.node,
+                r.status,
+                r.steps_added,
+                r.new_open_nodes.len(),
+                format_open_preview(&r.new_open_nodes)
+            );
+        }
+    }
+    if info.skipped_targets > 0 {
         println!(
-            "auto {}: {} (+{} steps, {} open: [{}])",
-            r.node,
-            r.status,
-            r.steps_added,
-            r.new_open_nodes.len(),
-            r.new_open_nodes.join(", ")
+            "skipped {} remaining target(s): {}",
+            info.skipped_targets,
+            info.stopped_reason.as_deref().unwrap_or("stopped early")
         );
     }
     println!(
-        "lemma {}: {} ({} open)",
-        info.lemma, info.verdict, info.open_obligations
+        "summary: {closed} closed, {discarded} discarded, {} skipped -> lemma {}: {} ({} open)",
+        info.skipped_targets, info.lemma, info.verdict, info.open_obligations
     );
 }
 

@@ -439,7 +439,14 @@ fn session_help_and_batch_flag_conflict() {
     let (rc, stdout, stderr) = run_binary(&["session", "--help"], &[]);
     assert_eq!(rc, 0, "session --help failed:\n{stderr}");
     for needle in [
-        "start", "frontier", "methods", "submit", "auto", "export", "stop",
+        "start",
+        "frontier",
+        "methods",
+        "submit",
+        "submit-auto",
+        "auto",
+        "export",
+        "stop",
     ] {
         assert!(stdout.contains(needle), "help missing {needle}:\n{stdout}");
     }
@@ -447,4 +454,202 @@ fn session_help_and_batch_flag_conflict() {
     let (crc, _, cerr) = run_binary(&["--parse-only", "session", "status"], &[]);
     assert_eq!(crc, 2, "batch flag with session must exit 2");
     assert!(cerr.contains("batch-mode flag"), "{cerr}");
+}
+
+/// Fixed-string `--match` (including unescaped parentheses), `--regex`,
+/// `--first`, `--limit`, and `frontier --match/--limit` with `total_rows`.
+#[test]
+fn methods_and_frontier_filtering_fixed_string_and_limits() {
+    if !maude_available() {
+        return;
+    }
+    let s = SessionGuard::new("filters");
+    let theory_pb = fixture("state_audit.spthy");
+    let theory = theory_pb.to_str().expect("utf8");
+
+    let _ = s.run_json(&[
+        "start",
+        theory,
+        "--lemma=transitioned_state_was_initialized",
+    ]);
+    // Step past simplify so we have `solve( ... )` methods containing parentheses.
+    let _ = s.run_json(&["submit", "n0:0"]);
+
+    // Fixed-string `--match` matches literal `(` without regex escaping.
+    let fixed = s.run_json(&["methods", "--frontier", "--match=solve("]);
+    let fixed_rows = fixed["rows"].as_array().expect("rows");
+    assert!(
+        !fixed_rows.is_empty(),
+        "fixed-string --match='solve(' must match solve(...) methods"
+    );
+    assert_eq!(
+        fixed["total_rows"].as_u64().unwrap() as usize,
+        fixed_rows.len()
+    );
+
+    // `--regex` opts into regular expression matching; invalid regex is rejected.
+    let regex_ok = s.run_json(&["methods", "--frontier", "--regex", "--match=^solve\\("]);
+    assert!(
+        !regex_ok["rows"].as_array().expect("rows").is_empty(),
+        "--regex must match ^solve\\("
+    );
+    let (bad_rc, _, bad_err) = s.run(&["methods", "--frontier", "--regex", "--match=solve("]);
+    assert_ne!(bad_rc, 0, "unclosed group under --regex must fail");
+    assert!(bad_err.contains("regex"), "{bad_err}");
+
+    // `--limit=1` caps returned rows while preserving `total_rows`.
+    let limited = s.run_json(&["methods", "--frontier", "--limit=1"]);
+    assert_eq!(limited["rows"].as_array().expect("rows").len(), 1);
+    assert!(limited["total_rows"].as_u64().unwrap() >= 1);
+
+    // `frontier --match` filters branch paths and `--limit` caps output.
+    let fr = s.run_json(&["frontier", "--match=(single-case)", "--limit=1"]);
+    assert_eq!(fr["rows"].as_array().expect("rows").len(), 1);
+    assert_eq!(fr["total_rows"].as_u64().unwrap(), 1);
+    let fr_none = s.run_json(&["frontier", "--match=nonexistent_branch_xyz"]);
+    assert!(fr_none["rows"].as_array().expect("rows").is_empty());
+    assert_eq!(fr_none["total_rows"].as_u64().unwrap(), 0);
+}
+
+/// Canopy-style `submit-auto` drives a lemma to `verified` via prioritized
+/// fixed-string method matchers, honors `--only-closed`, and exports a proof
+/// that replays cleanly.
+#[test]
+fn submit_auto_closes_proof_and_respects_only_closed() {
+    if !maude_available() {
+        return;
+    }
+    let s = SessionGuard::new("subauto");
+    let theory_pb = fixture("state_audit.spthy");
+    let theory = theory_pb.to_str().expect("utf8");
+
+    let _ = s.run_json(&[
+        "start",
+        theory,
+        "--lemma=transitioned_state_was_initialized",
+    ]);
+
+    // `--only-closed` with a pattern that only matches `simplify` must leave the
+    // tree untouched (discarding the incomplete 1-step expansion).
+    let disc = s.run_json(&[
+        "submit-auto",
+        "n0",
+        "-p",
+        "simplify",
+        "--only-closed",
+        "--max-steps=10",
+    ]);
+    assert_eq!(disc["results"][0]["committed"], false);
+    assert_eq!(disc["results"][0]["stop_reason"], "only_closed_discarded");
+    let st_after_disc = s.run_json(&["status"]);
+    assert_eq!(st_after_disc["proof_steps"], 1);
+    assert_eq!(st_after_disc["open_obligations"], 1);
+
+    // Prioritized matchers drive the whole lemma to `verified` in one command.
+    let proved = s.run_json(&[
+        "submit-auto",
+        "--frontier",
+        "-p",
+        "simplify",
+        "-p",
+        "Transitioned(",
+        "-p",
+        "Live(",
+        "--max-steps=32",
+        "--max-depth=12",
+        "--timeout=15",
+    ]);
+    assert_eq!(proved["verdict"], "verified");
+    assert_eq!(proved["decided"], true);
+    assert_eq!(proved["open_obligations"], 0);
+    assert_eq!(proved["targets_closed"], 1);
+    assert!(proved["total_steps_applied"].as_u64().unwrap() >= 2);
+
+    // Export and verify clean replay.
+    let exported = s.dir.join("subauto_proved.spthy");
+    let (erc, _, eerr) = s.run(&["export", &format!("-o={}", exported.display())]);
+    assert_eq!(erc, 0, "export failed:\n{eerr}");
+    let diag = s.dir.join("subauto_diag.json");
+    let (drc, _, dstderr) = run_binary(
+        &[
+            &format!("--proof-diagnostics={}", diag.display()),
+            "--lemma=transitioned_state_was_initialized",
+        ],
+        &[exported.as_path()],
+    );
+    assert_eq!(drc, 0, "replay failed:\n{dstderr}");
+}
+
+/// `auto` honors global `--bound` (rejecting `--depth` + `--bound` together),
+/// stops early once a lemma is decided, and discards incomplete timed-out runs
+/// unless `--keep-partial` or `--depth` is passed.
+#[test]
+fn auto_bound_fallback_conflict_and_early_stop() {
+    if !maude_available() {
+        return;
+    }
+    let s = SessionGuard::new("autobound");
+    let theory_pb = fixture("state_audit.spthy");
+    let theory = theory_pb.to_str().expect("utf8");
+
+    let _ = s.run_json(&[
+        "start",
+        theory,
+        "--lemma=transitioned_state_was_initialized",
+    ]);
+
+    // Passing both `--depth` and `--bound` must fail cleanly.
+    let (crc, _, cerr) = s.run(&["auto", "n0", "--depth=1", "--bound=1"]);
+    assert_ne!(crc, 0, "--depth + --bound together must error");
+    assert!(
+        cerr.contains("--depth") && cerr.contains("--bound"),
+        "{cerr}"
+    );
+
+    // Global `--bound=1` maps to `auto --depth=1` instead of being silently ignored.
+    let bounded = s.run_json(&["auto", "n0", "--bound=1"]);
+    assert_eq!(bounded["results"][0]["committed"], true);
+    assert_eq!(bounded["verdict"], "analysis incomplete");
+
+    // Incomplete timed-out run without `--depth` is discarded by default and
+    // leaves the tree untouched; `--keep-partial` retains it.
+    let _ = s.run(&["stop"]);
+    let s2 = SessionGuard::new("autodisc");
+    let loop_pb = s2.dir.join("loop.spthy");
+    std::fs::write(
+        &loop_pb,
+        r#"theory AutoLoop
+begin
+builtins: hashing
+rule Step:
+  [ Loop(x) ] --> [ Loop(h(x)) ]
+rule Goal:
+  [ Loop(x) ] --[ Reached(x) ]-> [ ]
+lemma never_reached:
+  all-traces "All x #i. Reached(x) @i ==> F"
+end
+"#,
+    )
+    .expect("write loop theory");
+    let _ = s2.run_json(&["start", loop_pb.to_str().expect("utf8")]);
+    let disc = s2.run_json(&["auto", "n0", "--timeout=1"]);
+    assert_eq!(
+        disc["results"][0]["committed"], false,
+        "incomplete auto run without --depth/--keep-partial must be discarded: {disc}"
+    );
+    let st_after_disc = s2.run_json(&["status"]);
+    assert_eq!(
+        st_after_disc["proof_steps"], 1,
+        "discarded auto run must not pollute the proof tree"
+    );
+    let kept = s2.run_json(&["auto", "n0", "--timeout=1", "--keep-partial"]);
+    assert_eq!(
+        kept["results"][0]["committed"], true,
+        "--keep-partial must retain the incomplete subtree: {kept}"
+    );
+    let st_after_kept = s2.run_json(&["status"]);
+    assert!(
+        st_after_kept["proof_steps"].as_u64().unwrap() > 1,
+        "--keep-partial must graft steps into the proof tree"
+    );
 }

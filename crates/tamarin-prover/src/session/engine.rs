@@ -14,6 +14,9 @@
 //! so `tamarin_theory::ProofNode` stays completely untouched.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
@@ -43,12 +46,18 @@ use crate::run::show_proof_status;
 use crate::session::protocol::{
     AutoInfo, AutoTargetOutcome, CheckpointInfo, ChildOutcome, FrontierInfo, FrontierRow,
     HistoryEntry, LemmaOverview, MethodRow, MethodsInfo, NodeRow, NodesInfo, Request, ResetInfo,
-    Response, ResponsePayload, ShowInfo, StatusInfo, StepOutcome, SubmitInfo, SubmitPair,
+    Response, ResponsePayload, ShowInfo, StatusInfo, StepOutcome, SubmitAutoInfo,
+    SubmitAutoTargetOutcome, SubmitInfo, SubmitPair,
 };
 
-/// Default per-node wall-clock budget (seconds) for `session auto` when the
+/// Default total wall-clock budget (seconds) for `session auto` when the
 /// caller provides neither `--depth` nor `--timeout`.
 pub(crate) const DEFAULT_AUTO_TIMEOUT_SECS: u64 = 30;
+
+/// Default limits for `session submit-auto`.
+pub(crate) const DEFAULT_SUBMIT_AUTO_MAX_STEPS: usize = 64;
+pub(crate) const DEFAULT_SUBMIT_AUTO_MAX_DEPTH: usize = 16;
+pub(crate) const DEFAULT_SUBMIT_AUTO_TIMEOUT_SECS: u64 = 30;
 
 const INVALID_STEP_REASON: &str = "invalid proof step encountered";
 const UNHANDLED_CASE_REASON: &str = "unhandled case";
@@ -152,24 +161,64 @@ impl SessionEngine {
             Request::SwitchLemma { lemma } => {
                 self.switch_lemma(&lemma).map(ResponsePayload::Status)
             }
-            Request::Frontier { all } => self.frontier(all).map(ResponsePayload::Frontier),
+            Request::Frontier {
+                all,
+                pattern,
+                regex,
+                limit,
+            } => self
+                .frontier(all, pattern.as_deref(), regex, limit)
+                .map(ResponsePayload::Frontier),
             Request::Nodes => self.nodes().map(ResponsePayload::Nodes),
             Request::Show { node } => self.show(&node).map(ResponsePayload::Show),
             Request::Methods {
                 nodes,
                 frontier,
                 pattern,
+                regex,
+                first,
+                limit,
             } => self
-                .methods(&nodes, frontier, pattern.as_deref())
+                .methods(&nodes, frontier, pattern.as_deref(), regex, first, limit)
                 .map(ResponsePayload::Methods),
             Request::Submit { steps } => self.submit(&steps).map(ResponsePayload::Submit),
+            Request::SubmitAuto {
+                nodes,
+                frontier,
+                patterns,
+                regex,
+                max_steps,
+                max_depth,
+                timeout_secs,
+                only_closed,
+            } => self
+                .submit_auto(
+                    &nodes,
+                    frontier,
+                    &patterns,
+                    regex,
+                    max_steps,
+                    max_depth,
+                    timeout_secs,
+                    only_closed,
+                )
+                .map(ResponsePayload::SubmitAuto),
             Request::Auto {
                 nodes,
                 frontier,
                 depth,
                 timeout_secs,
+                node_timeout_secs,
+                keep_partial,
             } => self
-                .auto(&nodes, frontier, depth, timeout_secs)
+                .auto(
+                    &nodes,
+                    frontier,
+                    depth,
+                    timeout_secs,
+                    node_timeout_secs,
+                    keep_partial,
+                )
                 .map(ResponsePayload::Auto),
             Request::Reset { node } => self.reset(&node).map(ResponsePayload::Reset),
             Request::Checkpoint { name } => self.checkpoint(&name).map(ResponsePayload::Checkpoint),
@@ -370,7 +419,17 @@ impl SessionEngine {
         Ok(self.status())
     }
 
-    fn frontier(&self, all: bool) -> Result<FrontierInfo, String> {
+    fn frontier(
+        &self,
+        all: bool,
+        pattern: Option<&str>,
+        use_regex: bool,
+        limit: Option<usize>,
+    ) -> Result<FrontierInfo, String> {
+        let matcher = match pattern {
+            Some(p) => Some(CompiledPattern::compile(p, use_regex)?),
+            None => None,
+        };
         let lemma = &self.active_lemma;
         let exists_trace = self.lemma_exists_trace(lemma);
         let state = self
@@ -391,12 +450,21 @@ impl SessionEngine {
             &mut rows,
         );
 
+        if let Some(m) = &matcher {
+            rows.retain(|r| m.matches(&r.branch));
+        }
+        let total_rows = rows.len();
+        if let Some(cap) = limit {
+            rows.truncate(cap);
+        }
+
         Ok(FrontierInfo {
             lemma: lemma.clone(),
             quantifier: quantifier_label(exists_trace).to_string(),
             verdict: show_proof_status(exists_trace, st).to_string(),
             decided,
             unfinishable_leaves,
+            total_rows,
             rows,
         })
     }
@@ -474,17 +542,18 @@ impl SessionEngine {
         nodes: &[String],
         use_frontier: bool,
         pattern: Option<&str>,
+        use_regex: bool,
+        first_only: bool,
+        limit: Option<usize>,
     ) -> Result<MethodsInfo, String> {
-        let regex = match pattern {
-            Some(p) => Some(
-                fancy_regex::Regex::new(p)
-                    .map_err(|e| format!("invalid --match regex {p:?}: {e}"))?,
-            ),
+        let matcher = match pattern {
+            Some(p) => Some(CompiledPattern::compile(p, use_regex)?),
             None => None,
         };
 
         let target_ids = self.resolve_targets(nodes, use_frontier)?;
         let mut rows = Vec::new();
+        let mut total_rows = 0usize;
         for raw_id in &target_ids {
             let (id, lemma, path) = self.resolve_node_id(raw_id)?;
             let state = self
@@ -505,22 +574,29 @@ impl SessionEngine {
             let node_label = format_node_id(id);
             for (idx, (method, expl)) in ranked.iter().enumerate() {
                 let label = pretty_proof_method_doc(method).render();
-                if let Some(re) = &regex
-                    && !re.is_match(&label).unwrap_or(false)
+                if let Some(m) = &matcher
+                    && !m.matches(&label)
                 {
                     continue;
                 }
-                rows.push(MethodRow {
-                    node: node_label.clone(),
-                    idx,
-                    method: label,
-                    explanation: expl.clone(),
-                });
+                total_rows += 1;
+                if limit.is_none_or(|cap| rows.len() < cap) {
+                    rows.push(MethodRow {
+                        node: node_label.clone(),
+                        idx,
+                        method: label,
+                        explanation: expl.clone(),
+                    });
+                }
+                if first_only {
+                    break;
+                }
             }
         }
 
         Ok(MethodsInfo {
             lemma: self.active_lemma.clone(),
+            total_rows,
             rows,
         })
     }
@@ -754,29 +830,352 @@ impl SessionEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn submit_auto(
+        &mut self,
+        nodes: &[String],
+        use_frontier: bool,
+        raw_patterns: &[String],
+        use_regex: bool,
+        max_steps: usize,
+        max_depth: usize,
+        timeout_secs: Option<u64>,
+        only_closed: bool,
+    ) -> Result<SubmitAutoInfo, String> {
+        if raw_patterns.is_empty() {
+            return Err(
+                "submit-auto requires at least one --pattern/-p matcher (e.g. -p \"St_1_UE(\")"
+                    .to_string(),
+            );
+        }
+        let patterns: Vec<CompiledPattern> = raw_patterns
+            .iter()
+            .map(|p| CompiledPattern::compile(p, use_regex))
+            .collect::<Result<_, _>>()?;
+
+        let target_ids = self.resolve_targets(nodes, use_frontier)?;
+        let deadline = timeout_secs
+            .or(Some(DEFAULT_SUBMIT_AUTO_TIMEOUT_SECS))
+            .filter(|&s| s > 0)
+            .map(|s| Instant::now() + Duration::from_secs(s));
+
+        struct PreparedTarget {
+            id: u64,
+            node_label: String,
+            lemma: String,
+            path: Vec<String>,
+            sys: System,
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        let mut affected_lemmas = BTreeSet::new();
+        let mut prepared = Vec::with_capacity(target_ids.len());
+        for raw_id in &target_ids {
+            let (id, lemma, path) = self.resolve_node_id(raw_id)?;
+            if !seen_ids.insert(id) {
+                return Err(format!(
+                    "duplicate target node {raw_id} in the same submit-auto batch"
+                ));
+            }
+            let state = self
+                .lemmas
+                .get(&lemma)
+                .ok_or_else(|| format!("lemma {lemma:?} is not loaded"))?;
+            let node =
+                navigate_at(&state.root, &path).ok_or_else(|| format!("stale node {raw_id:?}"))?;
+            if !is_open_obligation(node) {
+                return Err(format!("node {raw_id} is not an open obligation"));
+            }
+            let sys = node
+                .annotation
+                .system()
+                .ok_or_else(|| format!("node {raw_id} has no annotated constraint system"))?
+                .clone();
+            affected_lemmas.insert(lemma.clone());
+            prepared.push(PreparedTarget {
+                id,
+                node_label: format_node_id(id),
+                lemma,
+                path,
+                sys,
+            });
+        }
+
+        // Pre-warm source caches before parallel Rayon execution.
+        for lemma in &affected_lemmas {
+            let kind = self.lemma_source_kind(lemma)?;
+            self.session
+                .context_for_sources(kind)
+                .map_err(|e| format!("source precomputation for {lemma:?}: {e}"))?;
+        }
+
+        let trace_flags: BTreeMap<String, Arc<AtomicBool>> = affected_lemmas
+            .iter()
+            .map(|l| (l.clone(), Arc::new(AtomicBool::new(false))))
+            .collect();
+
+        struct ComputedTarget {
+            target: PreparedTarget,
+            subtree: ProofNode,
+            steps_applied: usize,
+            stop_reason: &'static str,
+        }
+
+        let session = &self.session;
+        let maude_pool = self.closed.maude_pool.clone();
+        let computed: Vec<Result<ComputedTarget, String>> = prepared
+            .into_par_iter()
+            .map(|target| {
+                let base_ctx = session
+                    .context_for_lemma(&target.lemma)
+                    .map_err(|e| format!("proof context: {e}"))?;
+                let lease = maude_pool
+                    .as_ref()
+                    .and_then(|pool| pool.try_acquire_ready());
+                let worker_ctx = match &lease {
+                    Some(l) => base_ctx.with_swapped_maude(l.handle().clone()),
+                    None => base_ctx,
+                };
+                let found_trace = trace_flags
+                    .get(&target.lemma)
+                    .expect("lemma trace flag exists");
+
+                let mut subtree = ProofNode {
+                    method: ProofMethod::Sorry(None),
+                    annotation: ProofAnnotation::checked(target.sys.clone()),
+                    children: BTreeMap::new(),
+                    status: NodeStatus::Sorry,
+                };
+                let mut steps_applied = 0usize;
+                let mut limit_hit: Option<&'static str> = None;
+
+                expand_pattern_node(
+                    &mut subtree,
+                    &worker_ctx,
+                    target.path.len(),
+                    0,
+                    &patterns,
+                    &mut steps_applied,
+                    max_steps,
+                    max_depth,
+                    deadline,
+                    found_trace,
+                    &mut limit_hit,
+                )?;
+
+                drop(worker_ctx);
+                drop(lease);
+
+                let stop_reason = if subtree.status == NodeStatus::Solved {
+                    "trace_found"
+                } else if is_closed_node_status(subtree.status) {
+                    "closed"
+                } else if let Some(reason) = limit_hit {
+                    reason
+                } else {
+                    "no_match"
+                };
+
+                Ok(ComputedTarget {
+                    target,
+                    subtree,
+                    steps_applied,
+                    stop_reason,
+                })
+            })
+            .collect();
+
+        // Commit sequentially with optimistic validation.
+        let mut results = Vec::with_capacity(computed.len());
+        let mut targets_closed = 0usize;
+        let mut total_steps_applied = 0usize;
+        let mut stopped_reason: Option<String> = None;
+        let mut last_lemma = self.active_lemma.clone();
+
+        for item in computed {
+            let ct = item?;
+            last_lemma = ct.target.lemma.clone();
+
+            if self.is_lemma_decided(&ct.target.lemma) {
+                if stopped_reason.is_none() {
+                    stopped_reason = Some("lemma decided".to_string());
+                }
+                results.push(SubmitAutoTargetOutcome {
+                    node: ct.target.node_label,
+                    lemma: ct.target.lemma,
+                    committed: false,
+                    status: format_node_status(NodeStatus::Sorry).to_string(),
+                    steps_applied: 0,
+                    new_open_nodes: Vec::new(),
+                    stop_reason: "lemma_decided".to_string(),
+                });
+                continue;
+            }
+
+            if ct.steps_applied == 0 {
+                if ct.stop_reason == "timeout" && stopped_reason.is_none() {
+                    stopped_reason = Some("timeout exhausted".to_string());
+                }
+                results.push(SubmitAutoTargetOutcome {
+                    node: ct.target.node_label,
+                    lemma: ct.target.lemma,
+                    committed: false,
+                    status: format_node_status(ct.subtree.status).to_string(),
+                    steps_applied: 0,
+                    new_open_nodes: Vec::new(),
+                    stop_reason: ct.stop_reason.to_string(),
+                });
+                continue;
+            }
+
+            let closed = is_closed_node_status(ct.subtree.status);
+            if only_closed && !closed {
+                results.push(SubmitAutoTargetOutcome {
+                    node: ct.target.node_label,
+                    lemma: ct.target.lemma,
+                    committed: false,
+                    status: format_node_status(ct.subtree.status).to_string(),
+                    steps_applied: ct.steps_applied,
+                    new_open_nodes: Vec::new(),
+                    stop_reason: "only_closed_discarded".to_string(),
+                });
+                continue;
+            }
+
+            let still_valid = self
+                .id_index
+                .get(&ct.target.id)
+                .is_some_and(|(l, p)| l == &ct.target.lemma && p == &ct.target.path)
+                && self
+                    .lemmas
+                    .get(&ct.target.lemma)
+                    .and_then(|ls| navigate_at(&ls.root, &ct.target.path))
+                    .is_some_and(is_open_obligation);
+
+            if !still_valid {
+                results.push(SubmitAutoTargetOutcome {
+                    node: ct.target.node_label,
+                    lemma: ct.target.lemma,
+                    committed: false,
+                    status: format_node_status(ct.subtree.status).to_string(),
+                    steps_applied: 0,
+                    new_open_nodes: Vec::new(),
+                    stop_reason: "stale".to_string(),
+                });
+                continue;
+            }
+
+            let subtree_status = ct.subtree.status;
+            let new_open_nodes =
+                self.graft_subtree(&ct.target.lemma, ct.target.id, &ct.target.path, ct.subtree);
+            total_steps_applied += ct.steps_applied;
+            if closed {
+                targets_closed += 1;
+            }
+            if subtree_status == NodeStatus::Solved && stopped_reason.is_none() {
+                stopped_reason = Some("lemma decided".to_string());
+            } else if ct.stop_reason == "timeout" && stopped_reason.is_none() {
+                stopped_reason = Some("timeout exhausted".to_string());
+            }
+
+            self.record_history(
+                "submit-auto",
+                &ct.target.lemma,
+                ct.target.path,
+                format!(
+                    "{} -> {} (+{} steps, {} open, {})",
+                    ct.target.node_label,
+                    format_node_status(subtree_status),
+                    ct.steps_applied,
+                    new_open_nodes.len(),
+                    ct.stop_reason
+                ),
+            );
+
+            results.push(SubmitAutoTargetOutcome {
+                node: ct.target.node_label,
+                lemma: ct.target.lemma,
+                committed: true,
+                status: format_node_status(subtree_status).to_string(),
+                steps_applied: ct.steps_applied,
+                new_open_nodes,
+                stop_reason: ct.stop_reason.to_string(),
+            });
+        }
+
+        let (verdict, decided, open_obligations) = self.lemma_verdict_summary(&last_lemma);
+        Ok(SubmitAutoInfo {
+            results,
+            targets_closed,
+            total_steps_applied,
+            stopped_reason,
+            lemma: last_lemma,
+            verdict,
+            decided,
+            open_obligations,
+        })
+    }
+
     fn auto(
         &mut self,
         nodes: &[String],
         use_frontier: bool,
         depth: Option<usize>,
         timeout_secs: Option<u64>,
+        node_timeout_secs: Option<u64>,
+        keep_partial: bool,
     ) -> Result<AutoInfo, String> {
         let target_ids = self.resolve_targets(nodes, use_frontier)?;
-        let effective_timeout = match (depth, timeout_secs) {
+        let effective_total_timeout = match (depth, timeout_secs) {
             (None, None) => Some(DEFAULT_AUTO_TIMEOUT_SECS),
+            (_, Some(0)) => None,
             (_, t) => t,
         };
+        let total_deadline =
+            effective_total_timeout.map(|secs| Instant::now() + Duration::from_secs(secs));
         let proof_bound = depth.unwrap_or(usize::MAX);
 
         let mut outcomes = Vec::with_capacity(target_ids.len());
+        let mut skipped_targets = 0usize;
+        let mut stopped_reason: Option<String> = None;
         let mut last_lemma = self.active_lemma.clone();
 
         // Run sequentially per target node: each call already forks internally
         // via `visit_forked` + `maude_pool`, and sequential execution avoids
         // nested-Rayon oversubscription and `template_ctx.maude` contention.
-        for raw_id in &target_ids {
+        for (idx, raw_id) in target_ids.iter().enumerate() {
             let (id, lemma, path) = self.resolve_node_id(raw_id)?;
             last_lemma = lemma.clone();
+
+            if self.is_lemma_decided(&lemma) {
+                skipped_targets = target_ids.len() - idx;
+                stopped_reason = Some("lemma already decided".to_string());
+                break;
+            }
+
+            let remaining_targets = (target_ids.len() - idx) as u64;
+            let node_budget_ms = match (total_deadline, node_timeout_secs) {
+                (Some(dl), node_cap) => {
+                    let remaining_ms =
+                        dl.saturating_duration_since(Instant::now()).as_millis() as u64;
+                    if remaining_ms == 0 {
+                        skipped_targets = target_ids.len() - idx;
+                        stopped_reason = Some("total timeout exhausted".to_string());
+                        break;
+                    }
+                    match node_cap {
+                        Some(secs) => secs.saturating_mul(1_000).min(remaining_ms),
+                        None if remaining_targets == 1 => remaining_ms,
+                        None => (remaining_ms / remaining_targets)
+                            .max(200)
+                            .min(remaining_ms),
+                    }
+                    .into()
+                }
+                (None, Some(secs)) => Some(secs.saturating_mul(1_000)),
+                (None, None) => None,
+            };
+
             let (sys, old_steps) = {
                 let state = self
                     .lemmas
@@ -803,64 +1202,36 @@ impl SessionEngine {
             };
 
             // Install thread-local deadline inside this execution scope.
-            let _deadline = effective_timeout
-                .map(|secs| ProofDeadlineGuard::set_ms(secs.saturating_mul(1_000)));
+            let _deadline = node_budget_ms.map(ProofDeadlineGuard::set_ms);
             let subtree = prove_system_in_session_with_options(&self.session, &lemma, sys, options)
                 .map_err(|e| format!("auto prove failed on {raw_id}: {e}"))?;
             drop(_deadline);
 
             let new_steps = count_proof_steps(&subtree);
+            let steps_added = new_steps.saturating_sub(old_steps);
             let subtree_status = subtree.status;
+            let closed = is_closed_node_status(subtree_status);
+            let should_commit = closed || depth.is_some() || keep_partial;
 
-            // Evict any previous descendants of `id`, keeping `id` itself on the grafted root.
-            let old_id_children = {
-                let ls = self.lemmas.get_mut(&lemma).expect("lemma exists");
-                let id_node =
-                    navigate_id_mut(&mut ls.id_tree, &path).expect("id_tree matches proof tree");
-                std::mem::take(&mut id_node.children)
-            };
-            for old_child in old_id_children.values() {
-                self.evict_subtree_ids(old_child);
+            if !should_commit {
+                drop(subtree);
+                collect_heap();
+                outcomes.push(AutoTargetOutcome {
+                    node: format_node_id(id),
+                    lemma,
+                    committed: false,
+                    status: format_node_status(subtree_status).to_string(),
+                    new_open_nodes: Vec::new(),
+                    steps_added,
+                    note: Some(
+                        "incomplete; discarded (pass --keep-partial or --depth to retain)"
+                            .to_string(),
+                    ),
+                });
+                continue;
             }
 
-            // Assign fresh monotonic IDs to all new checked descendants.
-            let mut new_id_children = BTreeMap::new();
-            let mut walk_path = path.clone();
-            for (case, child) in &subtree.children {
-                if !child.annotation.is_checked() {
-                    continue;
-                }
-                walk_path.push(case.clone());
-                let child_tree = self.assign_fresh_ids(&lemma, child, &mut walk_path);
-                walk_path.pop();
-                new_id_children.insert(case.clone(), child_tree);
-            }
-
-            // Collect newly open frontier IDs inside this grafted subtree.
-            let new_id_root = IdTree {
-                id,
-                children: new_id_children,
-            };
-            let mut sub_frontier = Vec::new();
-            let mut sub_path = path.clone();
-            collect_frontier(
-                &subtree,
-                &new_id_root,
-                false,
-                &mut sub_path,
-                &mut sub_frontier,
-            );
-            let new_open_nodes: Vec<String> = sub_frontier.into_iter().map(|r| r.id).collect();
-
-            {
-                let ls = self.lemmas.get_mut(&lemma).expect("lemma exists");
-                let node = navigate_mut(&mut ls.root, &path).expect("path checked");
-                *node = subtree;
-                recompute_ancestor_statuses(&mut ls.root, &path);
-
-                let id_node = navigate_id_mut(&mut ls.id_tree, &path).expect("id_tree path");
-                *id_node = new_id_root;
-            }
+            let new_open_nodes = self.graft_subtree(&lemma, id, &path, subtree);
 
             self.record_history(
                 "auto",
@@ -869,28 +1240,101 @@ impl SessionEngine {
                 format!(
                     "{raw_id} -> {} (+{} steps, {} open)",
                     format_node_status(subtree_status),
-                    new_steps.saturating_sub(old_steps),
+                    steps_added,
                     new_open_nodes.len()
                 ),
             );
 
+            let decided_now = self.is_lemma_decided(&lemma);
             outcomes.push(AutoTargetOutcome {
                 node: format_node_id(id),
                 lemma,
+                committed: true,
                 status: format_node_status(subtree_status).to_string(),
                 new_open_nodes,
-                steps_added: new_steps.saturating_sub(old_steps),
+                steps_added,
+                note: None,
             });
+
+            if decided_now && idx + 1 < target_ids.len() {
+                skipped_targets = target_ids.len() - idx - 1;
+                stopped_reason = Some("lemma decided".to_string());
+                break;
+            }
         }
 
         let (verdict, decided, open_obligations) = self.lemma_verdict_summary(&last_lemma);
         Ok(AutoInfo {
             results: outcomes,
+            skipped_targets,
+            stopped_reason,
             lemma: last_lemma,
             verdict,
             decided,
             open_obligations,
         })
+    }
+
+    fn graft_subtree(
+        &mut self,
+        lemma: &str,
+        id: u64,
+        path: &[String],
+        subtree: ProofNode,
+    ) -> Vec<String> {
+        let old_id_children = {
+            let ls = self.lemmas.get_mut(lemma).expect("lemma exists");
+            let id_node =
+                navigate_id_mut(&mut ls.id_tree, path).expect("id_tree matches proof tree");
+            std::mem::take(&mut id_node.children)
+        };
+        for old_child in old_id_children.values() {
+            self.evict_subtree_ids(old_child);
+        }
+
+        let mut new_id_children = BTreeMap::new();
+        let mut walk_path = path.to_vec();
+        for (case, child) in &subtree.children {
+            if !child.annotation.is_checked() {
+                continue;
+            }
+            walk_path.push(case.clone());
+            let child_tree = self.assign_fresh_ids(lemma, child, &mut walk_path);
+            walk_path.pop();
+            new_id_children.insert(case.clone(), child_tree);
+        }
+
+        let new_id_root = IdTree {
+            id,
+            children: new_id_children,
+        };
+        let mut sub_frontier = Vec::new();
+        let mut sub_path = path.to_vec();
+        collect_frontier(
+            &subtree,
+            &new_id_root,
+            false,
+            &mut sub_path,
+            &mut sub_frontier,
+        );
+        let new_open_nodes: Vec<String> = sub_frontier.into_iter().map(|r| r.id).collect();
+
+        {
+            let ls = self.lemmas.get_mut(lemma).expect("lemma exists");
+            let node = navigate_mut(&mut ls.root, path).expect("path checked");
+            *node = subtree;
+            recompute_ancestor_statuses(&mut ls.root, path);
+
+            let id_node = navigate_id_mut(&mut ls.id_tree, path).expect("id_tree path");
+            *id_node = new_id_root;
+        }
+        new_open_nodes
+    }
+
+    fn is_lemma_decided(&self, lemma: &str) -> bool {
+        self.lemmas
+            .get(lemma)
+            .is_some_and(|ls| is_decided(proof_status(&ls.root)))
     }
 
     fn reset(&mut self, raw_id: &str) -> Result<ResetInfo, String> {
@@ -1040,7 +1484,7 @@ impl SessionEngine {
 
     fn resolve_targets(&self, nodes: &[String], use_frontier: bool) -> Result<Vec<String>, String> {
         if use_frontier {
-            let info = self.frontier(false)?;
+            let info = self.frontier(false, None, false, None)?;
             let ids: Vec<String> = info.rows.into_iter().map(|r| r.id).collect();
             if ids.is_empty() {
                 return Err(format!(
@@ -1109,6 +1553,150 @@ fn quantifier_label(exists_trace: bool) -> &'static str {
 
 fn is_decided(st: ProofStatus) -> bool {
     matches!(st, ProofStatus::TraceFound | ProofStatus::Complete)
+}
+
+fn is_closed_node_status(st: NodeStatus) -> bool {
+    matches!(
+        st,
+        NodeStatus::Contradictory | NodeStatus::Solved | NodeStatus::Unfinishable
+    )
+}
+
+struct CompiledPattern {
+    raw: String,
+    regex: Option<fancy_regex::Regex>,
+}
+
+impl CompiledPattern {
+    fn compile(raw: &str, use_regex: bool) -> Result<Self, String> {
+        let regex = if use_regex {
+            Some(
+                fancy_regex::Regex::new(raw)
+                    .map_err(|e| format!("invalid regex pattern {raw:?}: {e}"))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            raw: raw.to_string(),
+            regex,
+        })
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        match &self.regex {
+            Some(re) => re.is_match(text).unwrap_or(false),
+            None => text.contains(&self.raw),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_pattern_node(
+    node: &mut ProofNode,
+    ctx: &ProofContext,
+    abs_depth: usize,
+    rel_depth: usize,
+    patterns: &[CompiledPattern],
+    steps_applied: &mut usize,
+    max_steps: usize,
+    max_depth: usize,
+    deadline: Option<Instant>,
+    found_trace: &AtomicBool,
+    limit_hit: &mut Option<&'static str>,
+) -> Result<(), String> {
+    if found_trace.load(Ordering::Relaxed) {
+        if limit_hit.is_none() {
+            *limit_hit = Some("trace_found");
+        }
+        return Ok(());
+    }
+    if !is_open_obligation(node) {
+        return Ok(());
+    }
+    if *steps_applied >= max_steps {
+        if limit_hit.is_none() {
+            *limit_hit = Some("max_steps");
+        }
+        return Ok(());
+    }
+    if rel_depth >= max_depth {
+        if limit_hit.is_none() {
+            *limit_hit = Some("max_depth");
+        }
+        return Ok(());
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        if limit_hit.is_none() {
+            *limit_hit = Some("timeout");
+        }
+        return Ok(());
+    }
+
+    let Some(sys) = node.annotation.system() else {
+        return Ok(());
+    };
+    let ranked = ranked_applicable_methods(ctx, sys, abs_depth)?;
+    let labeled: Vec<(ProofMethod, String)> = ranked
+        .into_iter()
+        .filter(|(m, _)| !matches!(m, ProofMethod::Sorry(_)))
+        .map(|(m, _)| {
+            let label = pretty_proof_method_doc(&m).render();
+            (m, label)
+        })
+        .collect();
+
+    let chosen = patterns.iter().find_map(|pat| {
+        labeled
+            .iter()
+            .find(|(_, label)| pat.matches(label))
+            .map(|(m, _)| m.clone())
+    });
+
+    let Some(method) = chosen else {
+        return Ok(());
+    };
+
+    let Some(cases) = exec_proof_method(ctx, &method, sys)
+        .map_err(|e| format!("exec method in submit-auto: {e}"))?
+    else {
+        return Ok(());
+    };
+    let (status, children) = build_children(ctx, &method, cases)?;
+    node.method = method;
+    node.children = children;
+    node.status = status;
+    *steps_applied += 1;
+
+    if node.status == NodeStatus::Solved {
+        found_trace.store(true, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    for child in node.children.values_mut() {
+        if is_open_obligation(child) {
+            expand_pattern_node(
+                child,
+                ctx,
+                abs_depth + 1,
+                rel_depth + 1,
+                patterns,
+                steps_applied,
+                max_steps,
+                max_depth,
+                deadline,
+                found_trace,
+                limit_hit,
+            )?;
+            if found_trace.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    }
+    if !node.children.is_empty() {
+        node.status = rollup_status(&node.children);
+    }
+    Ok(())
 }
 
 fn is_open_obligation(node: &ProofNode) -> bool {
